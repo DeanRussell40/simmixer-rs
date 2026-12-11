@@ -154,8 +154,66 @@ pub fn swap_in(exe: &Path, new: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn wait_between_checks() {
-    std::thread::sleep(Duration::from_secs(6 * 3600));
+fn iracing_running() -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let n = String::from_utf16_lossy(&e.szExeFile[..e.szExeFile.iter().position(|c| *c == 0).unwrap_or(260)]);
+                if n.eq_ignore_ascii_case("iRacingSim64DX11.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+        found
+    }
+}
+
+/// Check now and every 6 hours; when a newer release is out, fetch it, wait
+/// for iRacing to be closed, swap it in and call `restart`.
+pub fn update_thread(log: impl Fn(&str) + Send + 'static, restart: impl Fn() + Send + 'static) {
+    std::thread::sleep(Duration::from_secs(20));
+    let current = env!("CARGO_PKG_VERSION");
+    let mut first = true;
+    loop {
+        match latest_release(None) {
+            Ok(rel) if version_newer(&rel.tag, current) => {
+                log(&format!("update    {} is out (running {current}), downloading", rel.tag));
+                match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| download(&rel, None, &exe).map(|n| (exe, n))) {
+                    Ok((exe, new)) => {
+                        while iracing_running() {
+                            std::thread::sleep(Duration::from_secs(30));
+                        }
+                        match swap_in(&exe, &new) {
+                            Ok(()) => {
+                                log(&format!("update    installed {}, restarting (previous kept as .old.exe)", rel.tag));
+                                restart();
+                                return;
+                            }
+                            Err(e) => log(&format!("update    could not install: {e}")),
+                        }
+                    }
+                    Err(e) => log(&format!("update    download failed: {e}")),
+                }
+            }
+            Ok(rel) => {
+                if first {
+                    log(&format!("update    up to date ({current}; latest release {})", rel.tag));
+                }
+            }
+            Err(e) => log(&format!("update    check failed: {e}")),
+        }
+        first = false;
+        std::thread::sleep(Duration::from_secs(6 * 3600));
+    }
 }
 
 #[cfg(test)]

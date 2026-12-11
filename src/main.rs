@@ -13,6 +13,7 @@ mod live;
 mod mic;
 mod settings;
 mod ui;
+mod updater;
 mod volumes;
 mod wasapi;
 
@@ -234,6 +235,13 @@ fn main() {
         };
         std::thread::Builder::new().name("status".into()).spawn(move || status_loop(st)).unwrap();
     }
+    if !tap_on {
+        let (s2, l2) = (stop.clone(), log.clone());
+        std::thread::Builder::new()
+            .name("updater".into())
+            .spawn(move || updater::update_thread(move |m| log_line(&l2, m), move || restart_self(&s2)))
+            .unwrap();
+    }
     {
         let (s2, l2) = (stop.clone(), log.clone());
         std::thread::Builder::new()
@@ -246,6 +254,19 @@ fn main() {
         .spawn(move || stats_loop(log, names, cinfo, stats, rst, rinfo, kstatus, percents, mic_info, mic_levels, vstatus))
         .unwrap();
     ui::run(ui_state);
+}
+
+/// Stop the audio, start a fresh copy of the (possibly just updated) exe,
+/// and let the UI remove the tray icon and exit. About half a second of
+/// silence.
+fn restart_self(stop: &AtomicBool) {
+    stop.store(true, Relaxed);
+    std::thread::sleep(Duration::from_millis(400));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(args).spawn();
+    }
+    ui::request_quit();
 }
 
 struct StatusSources {
@@ -366,13 +387,7 @@ fn watch_config(stop: Arc<AtomicBool>, log: std::path::PathBuf, mut current: con
             live::Outcome::NeedsRestart => {}
         }
         log_line(&log, "config    devices changed in simmixer.json - restarting with the new settings");
-        stop.store(true, Relaxed);
-        std::thread::sleep(Duration::from_millis(400));
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).args(args).spawn();
-        }
-        ui::request_quit();
+        restart_self(&stop);
         return;
     }
 }
