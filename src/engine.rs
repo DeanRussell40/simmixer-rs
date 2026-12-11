@@ -45,8 +45,10 @@ enum State {
 }
 
 const WINDOW: usize = 24000; // 0.5 s of output frames per control step
-const MARGIN_START_MS: f64 = 3.0;
-const MARGIN_MIN_MS: f64 = 2.0;
+// The VB-Cables deliver in ~20 ms lumps; measured margins settle at 14-17 ms,
+// so start there instead of growing to it through audible dropouts.
+const MARGIN_START_MS: f64 = 16.0;
+const MARGIN_MIN_MS: f64 = 6.0;
 const MARGIN_MAX_MS: f64 = 40.0;
 const PPM_STEADY: f64 = 500.0;
 const PPM_FAST: f64 = 10000.0; // 1 %, only while more than 10 ms too full

@@ -583,12 +583,13 @@ impl SettingsApp {
         let t = th();
         let chans = self.channels();
         let cols = if ui.available_width() > 640.0 { 2 } else { 1 };
-        let w = (ui.available_width() - 16.0 * (cols as f32 - 1.0)) / cols as f32;
         for row in chans.chunks(cols) {
-            ui.horizontal(|ui| {
-                for (knob, name, source, preset) in row {
-                    let st = self.chan_status(*knob).cloned().unwrap_or(Value::Null);
-                    ui.allocate_ui(egui::vec2(w, 200.0), |ui| {
+            let sts: Vec<Value> = row.iter().map(|c| self.chan_status(c.0).cloned().unwrap_or(Value::Null)).collect();
+            ui.columns(cols, |cs| {
+                for (ci, (knob, name, source, preset)) in row.iter().enumerate() {
+                    let st = &sts[ci];
+                    let ui = &mut cs[ci];
+                    {
                         card(ui, "", |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(light(name, 24.0).color(t.ink));
@@ -606,7 +607,7 @@ impl SettingsApp {
                             ui.label(RichText::new(format!("EQ  {preset}")).size(14.0).color(t.soft));
                             ui.label(RichText::new(source.trim_end_matches(" (VB-Audio Virtual").trim_end_matches(" (VB-Audio Cable")).size(14.0).color(t.soft));
                         });
-                    });
+                    }
                 }
             });
             ui.add_space(14.0);
@@ -742,15 +743,16 @@ impl SettingsApp {
                 }
                 ui.horizontal(|ui| {
                     ui.label("Output buffer");
+                    let opts = [None, Some(5.0), Some(10.0)];
                     let cur = root["engine_period_ms"].as_f64();
-                    for (lab, v) in [("Smallest", None), ("5 ms", Some(5.0)), ("10 ms", Some(10.0))] {
-                        if ui.selectable_label(cur == v, lab).clicked() {
-                            root["engine_period_ms"] = match v {
-                                Some(x) => json!(x),
-                                None => Value::Null,
-                            };
-                            changed = true;
-                        }
+                    let mut sel = opts.iter().position(|o| *o == cur).unwrap_or(0);
+                    let names = vec!["Smallest".to_string(), "5 ms".into(), "10 ms".into()];
+                    if pills(ui, &names, &mut sel) {
+                        root["engine_period_ms"] = match opts[sel] {
+                            Some(x) => json!(x),
+                            None => Value::Null,
+                        };
+                        changed = true;
                     }
                 });
                 let mut pop = root["popups"].as_bool().unwrap_or(true);

@@ -268,6 +268,7 @@ fn status_loop(s: StatusSources) {
     let mut hold: HashMap<u32, f32> = HashMap::new();
     let mut last_starves: HashMap<u32, u64> = HashMap::new();
     let mut recent_starve_until = std::time::Instant::now();
+    let started = std::time::Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(250));
         let names = s.names.lock().unwrap().clone();
@@ -282,7 +283,8 @@ fn status_loop(s: StatusSources) {
             };
             let h = hold.entry(k).or_insert(0.0);
             *h = lvl.max(*h * 0.7);
-            if starves > *last_starves.get(&k).unwrap_or(&starves) {
+            // the first seconds are buffers filling, not dropouts worth showing
+            if started.elapsed() > Duration::from_secs(15) && starves > *last_starves.get(&k).unwrap_or(&starves) {
                 recent_starve_until = std::time::Instant::now() + Duration::from_secs(10);
             }
             last_starves.insert(k, starves);
