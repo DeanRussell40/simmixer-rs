@@ -1,0 +1,527 @@
+//! WASAPI plumbing: find endpoints by name, event-driven capture and render.
+
+use crate::engine::{ChanStats, Mixer};
+use rtrb::Producer;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use windows::core::{Interface, GUID, HSTRING};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::*;
+
+pub const RATE: u32 = 48000;
+const SUB_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const SUB_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const E_NOT_ALIGNED: i32 = 0x88890019u32 as i32;
+
+pub fn qpc_secs() -> f64 {
+    let mut c = 0i64;
+    let mut f = 0i64;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut c);
+        let _ = QueryPerformanceFrequency(&mut f);
+    }
+    c as f64 / f as f64
+}
+
+pub fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+/// Run the calling thread under MMCSS "Pro Audio" at critical priority.
+pub fn mmcss() -> Option<HANDLE> {
+    unsafe {
+        let mut idx = 0u32;
+        let h = AvSetMmThreadCharacteristicsW(&HSTRING::from("Pro Audio"), &mut idx).ok()?;
+        let _ = AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL);
+        Some(h)
+    }
+}
+
+pub fn find_device(name: &str, render: bool) -> windows::core::Result<(IMMDevice, String)> {
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let flow = if render { eRender } else { eCapture };
+        let coll = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let want = name.trim().to_lowercase();
+        for i in 0..coll.GetCount()? {
+            let d = coll.Item(i)?;
+            let st = d.OpenPropertyStore(STGM_READ)?;
+            let pv = st.GetValue(&PKEY_Device_FriendlyName)?;
+            let fname = pv.to_string();
+            if fname.to_lowercase().starts_with(&want) {
+                return Ok((d, fname));
+            }
+        }
+        Err(windows::core::Error::new(windows::core::HRESULT(0x80070490u32 as i32), format!("no endpoint '{name}'")))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SampleKind {
+    F32,
+    I16,
+    I24in32,
+    I32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fmt {
+    pub ch: u16,
+    pub kind: SampleKind,
+}
+
+fn make_fmt(ch: u16, kind: SampleKind) -> WAVEFORMATEXTENSIBLE {
+    let (bits, valid, sub) = match kind {
+        SampleKind::F32 => (32, 32, SUB_FLOAT),
+        SampleKind::I16 => (16, 16, SUB_PCM),
+        SampleKind::I24in32 => (32, 24, SUB_PCM),
+        SampleKind::I32 => (32, 32, SUB_PCM),
+    };
+    let mask = match ch {
+        1 => 0x4,
+        2 => 0x3,
+        6 => 0x3F,
+        8 => 0x63F,
+        _ => 0x3,
+    };
+    let ba = ch * bits / 8;
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: 0xFFFE,
+            nChannels: ch,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * ba as u32,
+            nBlockAlign: ba,
+            wBitsPerSample: bits,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: valid },
+        dwChannelMask: mask,
+        SubFormat: sub,
+    }
+}
+
+fn parse_mix(p: *const WAVEFORMATEX) -> Fmt {
+    unsafe {
+        let w = std::ptr::read_unaligned(p);
+        let tag = w.wFormatTag;
+        let bits = w.wBitsPerSample;
+        let mut kind = if bits == 16 { SampleKind::I16 } else { SampleKind::I32 };
+        if tag == 3 {
+            kind = SampleKind::F32;
+        } else if tag == 0xFFFE {
+            let x = std::ptr::read_unaligned(p as *const WAVEFORMATEXTENSIBLE);
+            let sub = x.SubFormat;
+            let valid = x.Samples.wValidBitsPerSample;
+            if sub == SUB_FLOAT {
+                kind = SampleKind::F32;
+            } else if bits == 32 && valid == 24 {
+                kind = SampleKind::I24in32;
+            }
+        }
+        Fmt { ch: w.nChannels, kind }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture: shared, event driven, Windows converts to 48 kHz float stereo.
+// Where the device's own mix format is already 48 kHz, IAudioClient3 lets us
+// ask for its smallest period instead of the default 10 ms.
+// ---------------------------------------------------------------------------
+
+pub struct CaptureInfo {
+    pub mode: String,
+    pub period_ms: f64,
+}
+
+pub fn capture_thread(
+    source: String,
+    mut prod: Producer<[f32; 2]>,
+    st: Arc<ChanStats>,
+    info: Arc<Mutex<CaptureInfo>>,
+    stop: Arc<AtomicBool>,
+) {
+    com_init();
+    let _mm = mmcss();
+    loop {
+        if stop.load(Relaxed) {
+            return;
+        }
+        match run_capture(&source, &mut prod, &st, &info, &stop) {
+            Ok(()) => return,
+            Err(e) => {
+                info.lock().unwrap().mode = format!("error: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+fn run_capture(
+    source: &str,
+    prod: &mut Producer<[f32; 2]>,
+    st: &ChanStats,
+    info: &Mutex<CaptureInfo>,
+    stop: &AtomicBool,
+) -> windows::core::Result<()> {
+    unsafe {
+        let (dev, fname) = find_device(source, false)?;
+        let ev = CreateEventW(None, false, false, None)?;
+        let want = make_fmt(2, SampleKind::F32);
+        let mut mode = String::new();
+        let mut period_ms = 10.0;
+
+        // try the low-latency shared stream first
+        let mut client: Option<IAudioClient> = None;
+        if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
+            let mix = c3.GetMixFormat()?;
+            let mw = std::ptr::read_unaligned(mix);
+            let mf = parse_mix(mix);
+            if mw.nSamplesPerSec == RATE {
+                let (mut def, mut fund, mut minp, mut maxp) = (0u32, 0u32, 0u32, 0u32);
+                if c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut minp, &mut maxp).is_ok()
+                    && c3
+                        .InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, minp, mix, None)
+                        .is_ok()
+                {
+                    period_ms = minp as f64 * 1000.0 / RATE as f64;
+                    mode = format!("shared low-latency {:?} {}ch", mf.kind, mf.ch);
+                    client = Some(c3.cast()?);
+                }
+            }
+            CoTaskMemFree(Some(mix as *const _));
+        }
+        let fmt;
+        let client = match client {
+            Some(c) => {
+                let mix = c.GetMixFormat()?;
+                fmt = parse_mix(mix);
+                CoTaskMemFree(Some(mix as *const _));
+                c
+            }
+            None => {
+                let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+                c.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    0,
+                    0,
+                    &want as *const _ as *const WAVEFORMATEX,
+                    None,
+                )?;
+                fmt = Fmt { ch: 2, kind: SampleKind::F32 };
+                mode = "shared, Windows converts to 48k float".into();
+                c
+            }
+        };
+        client.SetEventHandle(ev)?;
+        let cap: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        {
+            let mut i = info.lock().unwrap();
+            i.mode = format!("{mode} ({fname})");
+            i.period_ms = period_ms;
+        }
+        let ch = fmt.ch as usize;
+        let mut last = 0.0f64;
+        while !stop.load(Relaxed) {
+            if WaitForSingleObject(ev, 500) != WAIT_OBJECT_0 {
+                continue;
+            }
+            loop {
+                let next = cap.GetNextPacketSize()?;
+                if next == 0 {
+                    break;
+                }
+                let mut data: *mut u8 = std::ptr::null_mut();
+                let mut n = 0u32;
+                let mut flags = 0u32;
+                cap.GetBuffer(&mut data, &mut n, &mut flags, None, None)?;
+                let n = n as usize;
+                let now = qpc_secs();
+                if last > 0.0 {
+                    let gap = ((now - last) * 1e6) as u64;
+                    if gap > st.worst_gap_us.load(Relaxed) {
+                        st.worst_gap_us.store(gap, Relaxed);
+                    }
+                    if gap > 20_000 {
+                        st.late_20ms.fetch_add(1, Relaxed);
+                    }
+                }
+                last = now;
+                let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+                match prod.write_chunk_uninit(n) {
+                    Ok(mut chunk) => {
+                        let (a, b) = chunk.as_mut_slices();
+                        let mut k = 0usize;
+                        for dst in a.iter_mut().chain(b.iter_mut()) {
+                            let v = if silent { [0.0, 0.0] } else { read_frame(data, k, ch, fmt.kind) };
+                            dst.write(v);
+                            k += 1;
+                        }
+                        chunk.commit_all();
+                    }
+                    Err(_) => {
+                        st.overflow.fetch_add(1, Relaxed);
+                    }
+                }
+                cap.ReleaseBuffer(n as u32)?;
+                st.frames_in.fetch_add(n as u64, Relaxed);
+                st.packets.fetch_add(1, Relaxed);
+            }
+        }
+        let _ = client.Stop();
+        let _ = CloseHandle(ev);
+        Ok(())
+    }
+}
+
+#[inline]
+unsafe fn read_frame(data: *const u8, k: usize, ch: usize, kind: SampleKind) -> [f32; 2] {
+    let r = |c: usize| -> f32 {
+        let i = k * ch + c;
+        match kind {
+            SampleKind::F32 => *(data as *const f32).add(i),
+            SampleKind::I16 => *(data as *const i16).add(i) as f32 / 32768.0,
+            SampleKind::I24in32 | SampleKind::I32 => *(data as *const i32).add(i) as f32 / 2147483648.0,
+        }
+    };
+    if ch >= 2 { [r(0), r(1)] } else { let m = r(0); [m, m] }
+}
+
+// ---------------------------------------------------------------------------
+// Render: exclusive event-driven at the smallest period the device takes;
+// otherwise IAudioClient3 at the engine's minimum shared period.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct RenderStats {
+    pub callbacks: AtomicU64,
+    pub worst_us: AtomicU64,
+    pub over_half: AtomicU64,
+    pub late_events: AtomicU64,
+    pub period_us: AtomicU64,
+    pub limiter_frames: AtomicU64,
+    pub clamped: AtomicU64,
+}
+
+pub struct RenderInfo {
+    pub mode: String,
+}
+
+/// Test tap: what we send (left channel), plus the G733 clock's DAC time of
+/// each block's first frame. Only allocated when asked for.
+pub struct Tap {
+    pub buf: Vec<f32>,
+    pub blocks: Vec<(u64, f64)>,
+    pub pos: AtomicU64,
+    pub nblocks: AtomicU64,
+}
+
+pub const TAP_FRAMES: usize = 48000 * 300;
+pub const TAP_BLOCKS: usize = 200_000;
+
+pub fn render_thread(
+    speakers: String,
+    period_ms: Option<f64>,
+    exclusive: bool,
+    mut mixer: Mixer,
+    rst: Arc<RenderStats>,
+    info: Arc<Mutex<RenderInfo>>,
+    tap: Option<Arc<Mutex<Tap>>>,
+    stop: Arc<AtomicBool>,
+) {
+    com_init();
+    let _mm = mmcss();
+    while !stop.load(Relaxed) {
+        if let Err(e) = run_render(&speakers, period_ms, exclusive, &mut mixer, &rst, &info, &tap, &stop) {
+            info.lock().unwrap().mode = format!("error: {e}");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_render(
+    speakers: &str,
+    period_ms: Option<f64>,
+    exclusive: bool,
+    mixer: &mut Mixer,
+    rst: &RenderStats,
+    info: &Mutex<RenderInfo>,
+    tap: &Option<Arc<Mutex<Tap>>>,
+    stop: &AtomicBool,
+) -> windows::core::Result<()> {
+    unsafe {
+        let (dev, fname) = find_device(speakers, true)?;
+        let ev = CreateEventW(None, false, false, None)?;
+        let mut chosen: Option<(IAudioClient, Fmt, u32, bool)> = None; // client, fmt, frames, exclusive
+
+        if exclusive {
+            let probe: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+            let (mut def, mut minp) = (0i64, 0i64);
+            probe.GetDevicePeriod(Some(&mut def), Some(&mut minp))?;
+            let mut per = minp;
+            if let Some(ms) = period_ms {
+                per = per.max((ms * 10_000.0) as i64);
+            }
+            let tries = [
+                (2, SampleKind::F32),
+                (2, SampleKind::I24in32),
+                (2, SampleKind::I16),
+                (8, SampleKind::F32),
+                (8, SampleKind::I24in32),
+                (8, SampleKind::I16),
+            ];
+            for (ch, kind) in tries {
+                let f = make_fmt(ch, kind);
+                let pf = &f as *const _ as *const WAVEFORMATEX;
+                if probe.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, pf, None).is_err() {
+                    continue;
+                }
+                let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+                let mut r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, per, per, pf, None);
+                let mut c = c;
+                if let Err(e) = &r {
+                    if e.code().0 == E_NOT_ALIGNED {
+                        let frames = c.GetBufferSize()?;
+                        let aligned = (10_000_000.0 * frames as f64 / RATE as f64 + 0.5) as i64;
+                        c = dev.Activate(CLSCTX_ALL, None)?;
+                        r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, aligned, aligned, pf, None);
+                    }
+                }
+                if r.is_ok() {
+                    let frames = c.GetBufferSize()?;
+                    chosen = Some((c, Fmt { ch, kind }, frames, true));
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() {
+            let c3: IAudioClient3 = dev.Activate(CLSCTX_ALL, None)?;
+            let mix = c3.GetMixFormat()?;
+            let mf = parse_mix(mix);
+            let (mut def, mut fund, mut minp, mut maxp) = (0u32, 0u32, 0u32, 0u32);
+            c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut minp, &mut maxp)?;
+            c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, minp, mix, None)?;
+            CoTaskMemFree(Some(mix as *const _));
+            let c: IAudioClient = c3.cast()?;
+            let frames = c.GetBufferSize()?;
+            chosen = Some((c, mf, frames, false));
+        }
+        let (client, fmt, buf_frames, excl) = chosen.unwrap();
+        client.SetEventHandle(ev)?;
+        let rc: IAudioRenderClient = client.GetService()?;
+        let clock: IAudioClock = client.GetService()?;
+        let clock_f = clock.GetFrequency()? as f64;
+        let (mut def, mut minp) = (0i64, 0i64);
+        client.GetDevicePeriod(Some(&mut def), Some(&mut minp))?;
+        let lat = client.GetStreamLatency().unwrap_or(0);
+        let period_frames = if excl { buf_frames as usize } else { (minp as f64 * RATE as f64 / 1e7) as usize };
+        rst.period_us.store((period_frames as f64 * 1e6 / RATE as f64) as u64, Relaxed);
+        info.lock().unwrap().mode = format!(
+            "{} {:?} {}ch, buffer {} frames ({:.2} ms), stream latency {:.2} ms ({fname})",
+            if excl { "exclusive" } else { "shared low-latency" },
+            fmt.kind,
+            fmt.ch,
+            buf_frames,
+            buf_frames as f64 * 1000.0 / RATE as f64,
+            lat as f64 / 10_000.0
+        );
+
+        // prefill silence, then start
+        let p = rc.GetBuffer(buf_frames)?;
+        std::ptr::write_bytes(p, 0, buf_frames as usize * fmt.ch as usize * bytes_per(fmt.kind));
+        rc.ReleaseBuffer(buf_frames, 0)?;
+        let mut written: u64 = buf_frames as u64;
+        client.Start()?;
+        let mut last_ev = 0.0f64;
+        let period_s = period_frames as f64 / RATE as f64;
+        while !stop.load(Relaxed) {
+            if WaitForSingleObject(ev, 200) != WAIT_OBJECT_0 {
+                rst.late_events.fetch_add(1, Relaxed);
+                continue;
+            }
+            let t0 = qpc_secs();
+            if last_ev > 0.0 && t0 - last_ev > 2.0 * period_s {
+                rst.late_events.fetch_add(1, Relaxed);
+            }
+            last_ev = t0;
+            let n = if excl { buf_frames } else { buf_frames - client.GetCurrentPadding()? };
+            if n == 0 {
+                continue;
+            }
+            let mix = mixer.render(n as usize, period_frames);
+            let p = rc.GetBuffer(n)?;
+            write_out(p, mix, fmt);
+            rc.ReleaseBuffer(n, 0)?;
+
+            if let Some(t) = tap {
+                if let Ok(mut t) = t.try_lock() {
+                    let (mut pos, mut qpc) = (0u64, 0u64);
+                    if clock.GetPosition(&mut pos, Some(&mut qpc)).is_ok() {
+                        let pos_frames = pos as f64 * RATE as f64 / clock_f;
+                        let dac = qpc as f64 * 1e-7 + (written as f64 - pos_frames) / RATE as f64;
+                        let nb = t.nblocks.load(Relaxed) as usize;
+                        let w = written;
+                        t.blocks[nb % TAP_BLOCKS] = (w, dac);
+                        t.nblocks.store(nb as u64 + 1, Relaxed);
+                    }
+                    let tp = t.pos.load(Relaxed) as usize;
+                    for (k, fr) in mix.iter().enumerate() {
+                        t.buf[(tp + k) % TAP_FRAMES] = fr[0];
+                    }
+                    t.pos.store((tp + mix.len()) as u64, Relaxed);
+                }
+            }
+            written += n as u64;
+
+            let dt = ((qpc_secs() - t0) * 1e6) as u64;
+            rst.callbacks.fetch_add(1, Relaxed);
+            if dt > rst.worst_us.load(Relaxed) {
+                rst.worst_us.store(dt, Relaxed);
+            }
+            if dt as f64 > 0.5 * period_s * 1e6 {
+                rst.over_half.fetch_add(1, Relaxed);
+            }
+            rst.limiter_frames.store(mixer.limiter.active_frames, Relaxed);
+            rst.clamped.store(mixer.limiter.clamped, Relaxed);
+        }
+        let _ = client.Stop();
+        let _ = CloseHandle(ev);
+        Ok(())
+    }
+}
+
+fn bytes_per(k: SampleKind) -> usize {
+    match k {
+        SampleKind::I16 => 2,
+        _ => 4,
+    }
+}
+
+#[inline]
+unsafe fn write_out(p: *mut u8, mix: &[[f32; 2]], fmt: Fmt) {
+    let ch = fmt.ch as usize;
+    for (k, fr) in mix.iter().enumerate() {
+        for c in 0..ch {
+            let v = if c < 2 { fr[c] } else { 0.0 };
+            let i = k * ch + c;
+            match fmt.kind {
+                SampleKind::F32 => *(p as *mut f32).add(i) = v,
+                SampleKind::I16 => *(p as *mut i16).add(i) = (v * 32767.0).round().clamp(-32768.0, 32767.0) as i16,
+                SampleKind::I24in32 | SampleKind::I32 => {
+                    *(p as *mut i32).add(i) = ((v as f64 * 2147483647.0).round().clamp(-2147483648.0, 2147483647.0) as i32) & !0xFF
+                }
+            }
+        }
+    }
+}

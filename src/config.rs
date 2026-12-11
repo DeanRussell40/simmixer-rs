@@ -1,0 +1,67 @@
+//! Reads the existing simmixer.json (read-only). Only what the engine needs.
+
+use serde_json::Value;
+use std::path::PathBuf;
+
+pub struct ChannelCfg {
+    pub knob: u32,
+    pub name: String,
+    pub source: String,
+    pub eq_gains: [f64; 10],
+    pub eq_headroom: bool,
+    pub direct: bool,
+}
+
+pub struct Config {
+    pub speakers: String,
+    pub boost: f64,
+    pub knob_port: Option<String>,
+    pub channels: Vec<ChannelCfg>,
+    pub duck_on: bool,
+    /// Requested render period in ms (engine_period_ms in json, else the
+    /// device minimum).
+    pub period_ms: Option<f64>,
+    /// Allow exclusive output (engine_exclusive_out, default true).
+    pub exclusive_out: bool,
+}
+
+pub fn home() -> PathBuf {
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()))
+}
+
+pub fn load() -> Result<Config, String> {
+    let path = home().join("simmixer.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("simmixer.json: {e}"))?;
+    let prof_name = v["profile"].as_str().unwrap_or("Default");
+    let prof = &v["profiles"][prof_name];
+    if prof.is_null() {
+        return Err(format!("profile '{prof_name}' missing"));
+    }
+    let mut channels = Vec::new();
+    for c in prof["channels"].as_array().cloned().unwrap_or_default() {
+        let mut g = [0.0f64; 10];
+        if let Some(arr) = c["eq"]["gains"].as_array() {
+            for (i, x) in arr.iter().take(10).enumerate() {
+                g[i] = x.as_f64().unwrap_or(0.0).clamp(-12.0, 12.0);
+            }
+        }
+        channels.push(ChannelCfg {
+            knob: c["knob"].as_u64().unwrap_or(0) as u32,
+            name: c["name"].as_str().unwrap_or("?").to_string(),
+            source: c["source"].as_str().unwrap_or("").to_string(),
+            eq_gains: g,
+            eq_headroom: c["eq"]["headroom"].as_bool().unwrap_or(true),
+            direct: c["direct"].as_bool().unwrap_or(false),
+        });
+    }
+    Ok(Config {
+        speakers: v["speakers"].as_str().unwrap_or("").to_string(),
+        boost: prof["boost"].as_f64().unwrap_or(2.5),
+        knob_port: v["knob_port"].as_str().map(|s| s.to_string()),
+        channels,
+        duck_on: prof["duck"]["on"].as_bool().unwrap_or(false),
+        period_ms: v["engine_period_ms"].as_f64(),
+        exclusive_out: v["engine_exclusive_out"].as_bool().unwrap_or(true),
+    })
+}

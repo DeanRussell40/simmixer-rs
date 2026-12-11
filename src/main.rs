@@ -1,0 +1,214 @@
+//! simmixer-engine: native low-latency replacement for SimMixer's audio path.
+//! Reads simmixer.json (never writes it). Run it with SimMixer closed.
+//!   simmixer-engine.exe [--tap]
+//! Log: %USERPROFILE%\simmixer_engine.log (every 30 s)
+
+mod config;
+mod dsp;
+mod engine;
+mod knobs;
+mod wasapi;
+
+use engine::{ChanStats, ChannelDsp, Mixer};
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+use wasapi::{CaptureInfo, RenderInfo, RenderStats, Tap, TAP_BLOCKS, TAP_FRAMES};
+
+pub static TABLE: LazyLock<dsp::SincTable> = LazyLock::new(dsp::SincTable::new);
+const MAX_BLOCK: usize = 4800;
+
+fn log_line(path: &std::path::Path, s: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}  {}", now_hms(), s);
+    }
+}
+
+fn now_hms() -> String {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let t = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+fn main() {
+    let tap_on = std::env::args().any(|a| a == "--tap");
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config: {e}");
+            std::process::exit(1);
+        }
+    };
+    let log = config::home().join("simmixer_engine.log");
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    }
+    LazyLock::force(&TABLE);
+    log_line(&log, &format!("start     simmixer-engine {} speakers='{}' boost={} channels={}{}",
+        env!("CARGO_PKG_VERSION"), cfg.speakers, cfg.boost, cfg.channels.len(),
+        if cfg.duck_on { " (ducking in json is ON but not implemented yet)" } else { "" }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut dsps = Vec::new();
+    let mut names = Vec::new();
+    let mut stats = Vec::new();
+    let mut cinfo = Vec::new();
+    let mut by_knob = HashMap::new();
+    for c in cfg.channels.iter().filter(|c| !c.direct && !c.source.is_empty()) {
+        let st = Arc::new(ChanStats::new(knobs::gain_for(50, cfg.boost)));
+        let (prod, cons) = rtrb::RingBuffer::<[f32; 2]>::new(dsp::HIST);
+        let info = Arc::new(Mutex::new(CaptureInfo { mode: "starting".into(), period_ms: 0.0 }));
+        {
+            let (src, st2, info2, stop2) = (c.source.clone(), st.clone(), info.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name(format!("cap {}", c.name))
+                .spawn(move || wasapi::capture_thread(src, prod, st2, info2, stop2))
+                .unwrap();
+        }
+        dsps.push(ChannelDsp::new(st.clone(), cons, dsp::Eq::new(&c.eq_gains, c.eq_headroom), MAX_BLOCK));
+        names.push(c.name.clone());
+        by_knob.insert(c.knob, st.clone());
+        stats.push(st);
+        cinfo.push(info);
+    }
+    let mixer = Mixer::new(dsps, MAX_BLOCK);
+    let rst = Arc::new(RenderStats::default());
+    let rinfo = Arc::new(Mutex::new(RenderInfo { mode: "starting".into() }));
+    let tap = if tap_on {
+        Some(Arc::new(Mutex::new(Tap {
+            buf: vec![0.0; TAP_FRAMES],
+            blocks: vec![(0, 0.0); TAP_BLOCKS],
+            pos: Default::default(),
+            nblocks: Default::default(),
+        })))
+    } else {
+        None
+    };
+    {
+        let (spk, per, ex, r2, i2, t2, s2) =
+            (cfg.speakers.clone(), cfg.period_ms, cfg.exclusive_out, rst.clone(), rinfo.clone(), tap.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("render".into())
+            .spawn(move || wasapi::render_thread(spk, per, ex, mixer, r2, i2, t2, s2))
+            .unwrap();
+    }
+    let kstatus = Arc::new(Mutex::new(String::from("no knob port in json")));
+    let percents = Arc::new(Mutex::new(HashMap::new()));
+    if let Some(port) = cfg.knob_port.clone() {
+        let (ks, pc, boost) = (kstatus.clone(), percents.clone(), cfg.boost);
+        std::thread::Builder::new()
+            .name("knobs".into())
+            .spawn(move || knobs::knob_thread(port, by_knob, boost, ks, pc))
+            .unwrap();
+    }
+    if let Some(t) = tap.clone() {
+        std::thread::spawn(move || tap_server(t));
+    }
+
+    // opening report, then stats every 30 s
+    std::thread::sleep(Duration::from_secs(3));
+    log_line(&log, &format!("opened    output {}", rinfo.lock().unwrap().mode));
+    for (n, i) in names.iter().zip(&cinfo) {
+        let i = i.lock().unwrap();
+        log_line(&log, &format!("opened    capture {n}: {} period {:.2} ms", i.mode, i.period_ms));
+    }
+    log_line(&log, &format!("knobs     {}", kstatus.lock().unwrap()));
+    let mut prev: Vec<[u64; 7]> = vec![[0; 7]; stats.len()];
+    let mut rprev = [0u64; 5];
+    let mut t_prev = wasapi::qpc_secs();
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+        let t = wasapi::qpc_secs();
+        let dt = t - t_prev;
+        t_prev = t;
+        let mut parts = Vec::new();
+        for (i, st) in stats.iter().enumerate() {
+            let cur = [
+                st.frames_in.load(Relaxed),
+                st.packets.load(Relaxed),
+                st.starves.load(Relaxed),
+                st.overflow.load(Relaxed),
+                st.late_20ms.load(Relaxed),
+                st.fast_trims.load(Relaxed),
+                st.silent_blocks.load(Relaxed),
+            ];
+            let d: Vec<u64> = cur.iter().zip(prev[i].iter()).map(|(a, b)| a - b).collect();
+            prev[i] = cur;
+            let fs = st.fill_sum.swap(0, Relaxed) as f64;
+            let fnn = st.fill_n.swap(0, Relaxed).max(1) as f64;
+            let fmin = st.fill_min.swap(u64::MAX, Relaxed);
+            let worst = st.worst_gap_us.swap(0, Relaxed);
+            let pk = f32::from_bits(st.peak_bits.swap(0, Relaxed));
+            parts.push(format!(
+                "{}: {:.0} frames/s in, worst gap {:.1} ms, late>20ms {}, starves {}, overflow {}, ratio {:+} ppm, cushion avg {:.1} ms min {} ms, margin {:.1} ms, fast trims {}, peak {:.2}",
+                names[i], d[0] as f64 / dt, worst as f64 / 1000.0, d[4], d[2], d[3],
+                st.ratio_ppm.load(Relaxed), fs / fnn / 48.0,
+                if fmin == u64::MAX { "-".to_string() } else { format!("{:.1}", fmin as f64 / 48.0) },
+                st.margin_frames.load(Relaxed) as f64 / 48.0, d[5], pk
+            ));
+        }
+        log_line(&log, &format!("feed      {}", parts.join(" | ")));
+        let rc = [
+            rst.callbacks.load(Relaxed),
+            rst.over_half.load(Relaxed),
+            rst.late_events.load(Relaxed),
+            rst.limiter_frames.load(Relaxed),
+            rst.clamped.load(Relaxed),
+        ];
+        let d: Vec<u64> = rc.iter().zip(rprev.iter()).map(|(a, b)| a - b).collect();
+        rprev = rc;
+        let worst = rst.worst_us.swap(0, Relaxed);
+        log_line(&log, &format!(
+            "output    {} callbacks, worst {:.2} ms of {:.2} ms period, over half {}, late events {}, limiter {:.1} ms active, clamped {} | {}",
+            d[0], worst as f64 / 1000.0, rst.period_us.load(Relaxed) as f64 / 1000.0, d[1], d[2],
+            d[3] as f64 / 48.0, d[4], rinfo.lock().unwrap().mode
+        ));
+        let pc = percents.lock().unwrap();
+        log_line(&log, &format!("knobs     {} {:?}", kstatus.lock().unwrap(), *pc));
+    }
+}
+
+/// Test hook: when tap_req.txt appears, write the last N seconds of output
+/// (left channel) and the per-block DAC times to tap_engine.bin.
+fn tap_server(tap: Arc<Mutex<Tap>>) {
+    let dir = config::home().join("Downloads").join("simmixer_tests");
+    let req = dir.join("tap_req.txt");
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let Ok(s) = std::fs::read_to_string(&req) else { continue };
+        let _ = std::fs::remove_file(&req);
+        let secs: f64 = s.trim().parse().unwrap_or(60.0);
+        let (x, start, blocks) = {
+            let t = tap.lock().unwrap();
+            let end = t.pos.load(Relaxed) as usize;
+            let n = ((secs * 48000.0) as usize).min(end).min(TAP_FRAMES - 48000);
+            let start = end - n;
+            let x: Vec<f32> = (start..end).map(|i| t.buf[i % TAP_FRAMES]).collect();
+            let nb = t.nblocks.load(Relaxed) as usize;
+            let first = nb.saturating_sub(TAP_BLOCKS - 10);
+            let b: Vec<(u64, f64)> = (first..nb)
+                .map(|i| t.blocks[i % TAP_BLOCKS])
+                .filter(|b| b.0 as usize + 4800 >= start)
+                .collect();
+            (x, start, b)
+        };
+        let mut out = Vec::with_capacity(24 + x.len() * 4 + blocks.len() * 16);
+        out.extend_from_slice(&(start as u64).to_le_bytes());
+        out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+        for v in &x {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (p, d) in &blocks {
+            out.extend_from_slice(&(*p as f64).to_le_bytes());
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        let tmp = dir.join("tap_engine.tmp");
+        if std::fs::write(&tmp, &out).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("tap_engine.bin"));
+        }
+    }
+}
