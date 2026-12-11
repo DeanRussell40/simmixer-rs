@@ -3,11 +3,15 @@
 //!   simmixer-engine.exe [--tap]
 //! Log: %USERPROFILE%\simmixer_engine.log (every 30 s)
 
+#![windows_subsystem = "windows"]
+
 mod config;
 mod dsp;
 mod engine;
 mod knobs;
 mod mic;
+mod ui;
+mod volumes;
 mod wasapi;
 
 use engine::{ChanStats, ChannelDsp, Mixer};
@@ -148,17 +152,94 @@ fn main() {
     }
     let kstatus = Arc::new(Mutex::new(String::from("no knob port in json")));
     let percents = Arc::new(Mutex::new(HashMap::new()));
+    let last_change = Arc::new(Mutex::new(None));
     if let Some(port) = cfg.knob_port.clone() {
-        let (ks, pc, boost) = (kstatus.clone(), percents.clone(), cfg.boost);
+        let (ks, pc, lc, boost) = (kstatus.clone(), percents.clone(), last_change.clone(), cfg.boost);
         std::thread::Builder::new()
             .name("knobs".into())
-            .spawn(move || knobs::knob_thread(port, by_knob, boost, ks, pc))
+            .spawn(move || knobs::knob_thread(port, by_knob, boost, ks, pc, lc))
             .unwrap();
     }
     if let Some(t) = tap.clone() {
         std::thread::spawn(move || tap_server(t));
     }
+    let vstatus = Arc::new(Mutex::new(String::from("checking default output")));
+    {
+        let (spk, vs, s2) = (cfg.speakers.clone(), vstatus.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("volumes".into())
+            .spawn(move || volumes::volume_thread(spk, vs, s2))
+            .unwrap();
+    }
 
+    let ui_state = Arc::new(ui::UiState {
+        names: cfg.channels.iter().filter(|c| !c.direct).map(|c| (c.knob, c.name.clone())).collect(),
+        percents: percents.clone(),
+        last_change,
+        popups: cfg.popups,
+        status: vstatus.clone(),
+        log_path: log.clone(),
+    });
+    {
+        let (s2, l2) = (stop.clone(), log.clone());
+        std::thread::Builder::new()
+            .name("json watch".into())
+            .spawn(move || watch_config(s2, l2))
+            .unwrap();
+    }
+    std::thread::Builder::new()
+        .name("stats".into())
+        .spawn(move || stats_loop(log, names, cinfo, stats, rst, rinfo, kstatus, percents, mic_info, mic_levels, vstatus))
+        .unwrap();
+    ui::run(ui_state);
+}
+
+/// When simmixer.json changes (and parses), restart the whole engine with the
+/// new settings: stop the audio threads, start a fresh copy of ourselves,
+/// then let the UI remove the tray icon and exit. Audio gap ~0.5 s, like
+/// pressing Apply in the Python app.
+fn watch_config(stop: Arc<AtomicBool>, log: std::path::PathBuf) {
+    let path = config::home().join("simmixer.json");
+    let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let start = mtime(&path);
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = mtime(&path);
+        if now == start || now.is_none() {
+            continue;
+        }
+        // let a burst of saves settle, and never restart on a half-written file
+        std::thread::sleep(Duration::from_millis(800));
+        if let Err(e) = config::load() {
+            log_line(&log, &format!("config    simmixer.json changed but can't be read ({e}); keeping current settings"));
+            continue;
+        }
+        log_line(&log, "config    simmixer.json changed - restarting with the new settings");
+        stop.store(true, Relaxed);
+        std::thread::sleep(Duration::from_millis(400));
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(args).spawn();
+        }
+        ui::request_quit();
+        return;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stats_loop(
+    log: std::path::PathBuf,
+    names: Vec<String>,
+    cinfo: Vec<Arc<Mutex<CaptureInfo>>>,
+    stats: Vec<Arc<ChanStats>>,
+    rst: Arc<RenderStats>,
+    rinfo: Arc<Mutex<RenderInfo>>,
+    kstatus: Arc<Mutex<String>>,
+    percents: Arc<Mutex<HashMap<u32, i32>>>,
+    mic_info: Arc<Mutex<RenderInfo>>,
+    mic_levels: Arc<Mutex<(f32, f32)>>,
+    vstatus: Arc<Mutex<String>>,
+) {
     // opening report, then stats every 30 s
     std::thread::sleep(Duration::from_secs(3));
     log_line(&log, &format!("opened    output {}", rinfo.lock().unwrap().mode));
@@ -222,6 +303,7 @@ fn main() {
         log_line(&log, &format!("knobs     {} {:?}", kstatus.lock().unwrap(), *pc));
         let (li, lo) = *mic_levels.lock().unwrap();
         log_line(&log, &format!("mic       {} | peak in {:.3} out {:.3}", mic_info.lock().unwrap().mode, li, lo));
+        log_line(&log, &format!("volumes   {}", vstatus.lock().unwrap()));
     }
 }
 

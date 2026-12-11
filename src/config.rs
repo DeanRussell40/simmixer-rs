@@ -34,6 +34,7 @@ pub struct MicCfg {
 
 pub struct Config {
     pub mic: MicCfg,
+    pub popups: bool,
     pub speakers: String,
     pub boost: f64,
     pub knob_port: Option<String>,
@@ -104,6 +105,7 @@ pub fn load() -> Result<Config, String> {
     };
     Ok(Config {
         mic,
+        popups: v["popups"].as_bool().unwrap_or(true),
         speakers: v["speakers"].as_str().unwrap_or("").to_string(),
         boost: prof["boost"].as_f64().unwrap_or(2.5),
         knob_port: v["knob_port"].as_str().map(|s| s.to_string()),

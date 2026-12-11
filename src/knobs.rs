@@ -26,6 +26,7 @@ pub fn knob_thread(
     boost: f64,
     status: Arc<Mutex<String>>,
     percents: Arc<Mutex<HashMap<u32, i32>>>,
+    last_change: Arc<Mutex<Option<(u32, Instant)>>>,
 ) {
     let line_re = Regex::new(r"^\s*(\d{1,3})@([1-9])\s*$").unwrap();
     let mut applied: HashMap<u32, i32> = HashMap::new();
@@ -37,7 +38,9 @@ pub fn knob_thread(
             Ok(p) => p,
             Err(e) => {
                 *status.lock().unwrap() = format!("{port}: {e}");
-                std::thread::sleep(Duration::from_secs(3));
+                // short retry: after a settings restart the old copy is
+                // still letting go of the port for a moment
+                std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
         };
@@ -101,6 +104,8 @@ pub fn knob_thread(
             }
             applied.insert(knob, new);
             set(new);
+            // a real turn (not the first reading or wobble): show the popup
+            *last_change.lock().unwrap() = Some((knob, now));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
