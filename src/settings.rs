@@ -127,7 +127,7 @@ fn looks_like_cable(n: &str) -> bool {
 fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
     let dir = std::path::Path::new(r"C:\Windows\Fonts");
-    for (name, file) in [("text", "segoeui.ttf"), ("light", "segoeuil.ttf"), ("bold", "segoeuisb.ttf")] {
+    for (name, file) in [("text", "segoeui.ttf"), ("light", "segoeuil.ttf"), ("bold", "seguisb.ttf")] {
         if let Ok(bytes) = std::fs::read(dir.join(file)) {
             f.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         }
@@ -135,11 +135,16 @@ fn fonts(ctx: &egui::Context) {
     if f.font_data.contains_key("text") {
         f.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "text".into());
     }
-    if f.font_data.contains_key("light") {
-        f.families.insert(egui::FontFamily::Name("light".into()), vec!["light".into(), "text".into()]);
-    }
-    if f.font_data.contains_key("bold") {
-        f.families.insert(egui::FontFamily::Name("bold".into()), vec!["bold".into(), "text".into()]);
+    // the named families must always exist; any missing font falls back to
+    // the normal text fonts rather than drawing empty boxes
+    let base = f.families[&egui::FontFamily::Proportional].clone();
+    for fam in ["light", "bold"] {
+        let mut list: Vec<String> = Vec::new();
+        if f.font_data.contains_key(fam) {
+            list.push(fam.into());
+        }
+        list.extend(base.iter().cloned());
+        f.families.insert(egui::FontFamily::Name(fam.into()), list);
     }
     ctx.set_fonts(f);
 }
@@ -183,6 +188,7 @@ fn style(ctx: &egui::Context) {
     v.widgets.active.weak_bg_fill = t.ink;
     v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
     ctx.all_styles_mut(|s| {
         s.visuals = v.clone();
         s.spacing.item_spacing = egui::vec2(10.0, 9.0);
@@ -220,7 +226,7 @@ fn paint_sky(ui: &egui::Ui) {
     }
     p.add(egui::Shape::mesh(mesh));
     let cloud = white_a(150);
-    for (cx, cy, rx, ry) in [(0.22, 0.20, 120.0, 22.0), (0.27, 0.185, 70.0, 26.0), (0.82, 0.30, 140.0, 20.0), (0.78, 0.285, 70.0, 22.0)] {
+    for (cx, cy, rx, ry) in [(0.62, 0.07, 120.0, 18.0), (0.67, 0.058, 64.0, 20.0), (0.90, 0.115, 110.0, 16.0), (0.87, 0.104, 56.0, 18.0)] {
         let c = egui::pos2(r.left() + r.width() * cx, r.top() + r.height() * cy);
         p.add(egui::Shape::ellipse_filled(c, egui::vec2(rx, ry), cloud));
     }
