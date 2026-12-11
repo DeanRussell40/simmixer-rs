@@ -62,6 +62,22 @@ pub fn find_device(name: &str, render: bool) -> windows::core::Result<(IMMDevice
     }
 }
 
+/// Friendly names of the active endpoints (for the settings window).
+pub fn list_devices(render: bool) -> Vec<String> {
+    let r: windows::core::Result<Vec<String>> = (|| unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let coll = en.EnumAudioEndpoints(if render { eRender } else { eCapture }, DEVICE_STATE_ACTIVE)?;
+        let mut v = Vec::new();
+        for i in 0..coll.GetCount()? {
+            let d = coll.Item(i)?;
+            v.push(d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string());
+        }
+        v.sort();
+        Ok(v)
+    })();
+    r.unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SampleKind {
     F32,

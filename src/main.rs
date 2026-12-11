@@ -11,6 +11,7 @@ mod engine;
 mod knobs;
 mod live;
 mod mic;
+mod settings;
 mod ui;
 mod volumes;
 mod wasapi;
@@ -39,6 +40,10 @@ fn now_hms() -> String {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--settings") {
+        settings::run();
+        return;
+    }
     let tap_on = std::env::args().any(|a| a == "--tap");
     let cfg = match config::load() {
         Ok(c) => c,

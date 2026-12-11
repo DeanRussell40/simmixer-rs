@@ -43,6 +43,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const ID_LOG: usize = 10;
 const ID_JSON: usize = 11;
 const ID_QUIT: usize = 12;
+const ID_SETTINGS: usize = 13;
 const POP_W: i32 = 280;
 const POP_H: i32 = 78;
 const RED: COLORREF = COLORREF(0x0010_10D8); // BGR: #D81010
@@ -154,6 +155,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let status = wide(&st.status.lock().unwrap().chars().take(90).collect::<String>());
                 let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status.as_ptr()));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(menu, MF_STRING | MF_DEFAULT, ID_SETTINGS, w!("Settings..."));
                 let _ = AppendMenuW(menu, MF_STRING, ID_LOG, w!("Open engine log"));
                 let _ = AppendMenuW(menu, MF_STRING, ID_JSON, w!("Open simmixer.json"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -169,6 +171,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_COMMAND => {
             let st = STATE.get().unwrap();
             match wp.0 & 0xFFFF {
+                ID_SETTINGS => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+                    }
+                }
                 ID_LOG => open(&st.log_path),
                 ID_JSON => open(&crate::config::home().join("simmixer.json")),
                 ID_QUIT => {
