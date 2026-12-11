@@ -46,10 +46,12 @@ const ID_QUIT: usize = 12;
 const ID_SETTINGS: usize = 13;
 const POP_W: i32 = 280;
 const POP_H: i32 = 78;
-const RED: COLORREF = COLORREF(0x0010_10D8); // BGR: #D81010
-const BG: COLORREF = COLORREF(0x0020_2020);
-const WHITE: COLORREF = COLORREF(0x00F0_F0F0);
-const DIM: COLORREF = COLORREF(0x0080_8080);
+// Jarvis glass-and-sky colours (COLORREF is 0x00BBGGRR)
+const RED: COLORREF = COLORREF(0x00D6_8F3D); // level bar: sky accent #3d8fd6
+const BG: COLORREF = COLORREF(0x00FB_F8F4); // frosted white #f4f8fb
+const WHITE: COLORREF = COLORREF(0x0036_2B1D); // text: ink #1d2b36
+const DIM: COLORREF = COLORREF(0x007E_6F5D); // soft #5d6f7e
+const TRACK: COLORREF = COLORREF(0x00E0_D6C9); // line #c9d6e0
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -122,7 +124,7 @@ unsafe fn paint_popup(hwnd: HWND) {
         SelectObject(hdc, old);
         let _ = DeleteObject(f1);
         // level bar
-        let track = CreateSolidBrush(COLORREF(0x0040_4040));
+        let track = CreateSolidBrush(TRACK);
         let bar = RECT { left: 16, top: 48, right: POP_W - 16, bottom: 58 };
         FillRect(hdc, &bar, track);
         let _ = DeleteObject(track);

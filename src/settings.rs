@@ -7,24 +7,41 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-// ---- theme: every colour lives here ------------------------------------
+// ---- theme: the Jarvis "glass and sky" look (Jarvis rotating house page):
+// sky gradient, frosted white glass cards, slate ink, dark pill for the
+// selected item. Every colour lives here.
 pub struct Theme {
-    pub bg: Color32,
+    pub sky_top: Color32,
+    pub sky_mid: Color32,
+    pub sky_low: Color32,
     pub glass: Color32,
     pub glass_edge: Color32,
+    pub field: Color32,
     pub ink: Color32,
-    pub mute: Color32,
+    pub soft: Color32,
+    pub line: Color32,
     pub accent: Color32,
+    pub lit: Color32,
     pub brand: Color32,
 }
 
+const fn white_a(a: u8) -> Color32 {
+    // premultiplied white at alpha a
+    Color32::from_rgba_premultiplied(a, a, a, a)
+}
+
 pub const THEME: Theme = Theme {
-    bg: Color32::from_rgba_premultiplied(10, 18, 32, 200),
-    glass: Color32::from_rgba_premultiplied(22, 36, 58, 170),
-    glass_edge: Color32::from_rgba_premultiplied(120, 180, 230, 60),
-    ink: Color32::from_rgb(236, 244, 252),
-    mute: Color32::from_rgb(140, 160, 185),
-    accent: Color32::from_rgb(56, 189, 248),
+    sky_top: Color32::from_rgb(0x5a, 0xa7, 0xe6),
+    sky_mid: Color32::from_rgb(0xa9, 0xd4, 0xf5),
+    sky_low: Color32::from_rgb(0xe9, 0xf4, 0xfb),
+    glass: white_a(107),      // rgba(255,255,255,.42)
+    glass_edge: white_a(153), // rgba(255,255,255,.6)
+    field: white_a(170),
+    ink: Color32::from_rgb(0x1d, 0x2b, 0x36),
+    soft: Color32::from_rgb(0x5d, 0x6f, 0x7e),
+    line: Color32::from_rgb(0xc9, 0xd6, 0xe0),
+    accent: Color32::from_rgb(0x3d, 0x8f, 0xd6),
+    lit: Color32::from_rgb(0xf5, 0xb2, 0x3c),
     brand: Color32::from_rgb(216, 16, 16),
 };
 
@@ -105,25 +122,108 @@ fn looks_like_cable(n: &str) -> bool {
     l.contains("cable") || l.contains("vb-audio")
 }
 
+/// Segoe UI (Windows' own) for text and Segoe UI Light for headings, the
+/// closest built-in match to the Jarvis page's Atkinson Hyperlegible/Outfit.
+fn fonts(ctx: &egui::Context) {
+    let mut f = egui::FontDefinitions::default();
+    let dir = std::path::Path::new(r"C:\Windows\Fonts");
+    for (name, file) in [("text", "segoeui.ttf"), ("light", "segoeuil.ttf"), ("bold", "segoeuisb.ttf")] {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            f.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        }
+    }
+    if f.font_data.contains_key("text") {
+        f.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "text".into());
+    }
+    if f.font_data.contains_key("light") {
+        f.families.insert(egui::FontFamily::Name("light".into()), vec!["light".into(), "text".into()]);
+    }
+    if f.font_data.contains_key("bold") {
+        f.families.insert(egui::FontFamily::Name("bold".into()), vec!["bold".into(), "text".into()]);
+    }
+    ctx.set_fonts(f);
+}
+
+fn light(s: impl Into<String>, size: f32) -> RichText {
+    RichText::new(s).size(size).family(egui::FontFamily::Name("light".into()))
+}
+
+fn bold(s: impl Into<String>, size: f32) -> RichText {
+    RichText::new(s).size(size).family(egui::FontFamily::Name("bold".into()))
+}
+
 fn style(ctx: &egui::Context) {
+    fonts(ctx);
     let t = &THEME;
-    let mut v = egui::Visuals::dark();
+    let mut v = egui::Visuals::light();
     v.panel_fill = Color32::TRANSPARENT;
-    v.window_fill = t.glass;
-    v.extreme_bg_color = Color32::from_rgba_premultiplied(8, 14, 26, 200);
+    v.window_fill = Color32::from_rgb(0xf4, 0xf8, 0xfb);
+    v.window_stroke = Stroke::new(1.0, t.line);
+    v.window_corner_radius = CornerRadius::same(16);
+    v.menu_corner_radius = CornerRadius::same(14);
+    v.extreme_bg_color = t.field;
     v.override_text_color = Some(t.ink);
-    v.selection.bg_fill = t.accent.gamma_multiply(0.6);
-    v.selection.stroke = Stroke::new(1.0, t.accent);
-    v.widgets.inactive.bg_fill = Color32::from_rgba_premultiplied(40, 60, 90, 160);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgba_premultiplied(40, 60, 90, 120);
-    v.widgets.hovered.bg_fill = Color32::from_rgba_premultiplied(60, 90, 130, 190);
-    v.widgets.active.bg_fill = t.accent.gamma_multiply(0.8);
+    v.hyperlink_color = t.accent;
+    v.selection.bg_fill = t.ink;
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    let round = CornerRadius::same(18);
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = round;
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgba_premultiplied(29, 43, 54, 38));
+    v.widgets.inactive.bg_fill = t.field;
+    v.widgets.inactive.weak_bg_fill = t.field;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.glass_edge);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.5, t.ink);
+    v.widgets.hovered.bg_fill = Color32::WHITE;
+    v.widgets.hovered.weak_bg_fill = Color32::WHITE;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.accent);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5, t.ink);
+    v.widgets.active.bg_fill = t.ink;
+    v.widgets.active.weak_bg_fill = t.ink;
+    v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     v.slider_trailing_fill = true;
     ctx.all_styles_mut(|s| {
         s.visuals = v.clone();
-        s.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        s.spacing.slider_width = 220.0;
+        s.spacing.item_spacing = egui::vec2(10.0, 9.0);
+        s.spacing.button_padding = egui::vec2(14.0, 6.0);
+        s.spacing.slider_width = 240.0;
+        s.spacing.slider_rail_height = 6.0;
+        s.spacing.interact_size.y = 30.0;
+        for (ts, size) in [(egui::TextStyle::Body, 16.0), (egui::TextStyle::Button, 16.0), (egui::TextStyle::Small, 13.0)] {
+            if let Some(f) = s.text_styles.get_mut(&ts) {
+                f.size = size;
+            }
+        }
     });
+}
+
+/// The sky behind everything: the Jarvis gradient plus a few soft clouds.
+fn paint_sky(ui: &egui::Ui) {
+    let t = &THEME;
+    let r = ui.ctx().content_rect();
+    let p = ui.painter();
+    let mut mesh = egui::Mesh::default();
+    let stops = [(0.0, t.sky_top), (0.55, t.sky_mid), (1.0, t.sky_low)];
+    for w in stops.windows(2) {
+        let (y0, c0) = w[0];
+        let (y1, c1) = w[1];
+        let top = r.top() + r.height() * y0;
+        let bot = r.top() + r.height() * y1;
+        let i = mesh.vertices.len() as u32;
+        mesh.colored_vertex(egui::pos2(r.left(), top), c0);
+        mesh.colored_vertex(egui::pos2(r.right(), top), c0);
+        mesh.colored_vertex(egui::pos2(r.left(), bot), c1);
+        mesh.colored_vertex(egui::pos2(r.right(), bot), c1);
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 3, i + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+    let cloud = white_a(150);
+    for (cx, cy, rx, ry) in [(0.22, 0.20, 120.0, 22.0), (0.27, 0.185, 70.0, 26.0), (0.82, 0.30, 140.0, 20.0), (0.78, 0.285, 70.0, 22.0)] {
+        let c = egui::pos2(r.left() + r.width() * cx, r.top() + r.height() * cy);
+        p.add(egui::Shape::ellipse_filled(c, egui::vec2(rx, ry), cloud));
+    }
 }
 
 fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -131,14 +231,43 @@ fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R)
     egui::Frame::new()
         .fill(t.glass)
         .stroke(Stroke::new(1.0, t.glass_edge))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(16)
+        .corner_radius(CornerRadius::same(26))
+        .inner_margin(egui::Margin::symmetric(26, 20))
+        .shadow(egui::Shadow { offset: [0, 14], blur: 36, spread: 0, color: Color32::from_rgba_premultiplied(20, 40, 60, 40) })
         .show(ui, |ui| {
-            ui.label(RichText::new(title).size(17.0).strong().color(t.ink));
-            ui.add_space(4.0);
+            ui.set_width(ui.available_width());
+            ui.label(light(title, 24.0).color(t.ink));
+            ui.add_space(6.0);
             add(ui)
         })
         .inner
+}
+
+/// The Jarvis nav: a glass pill with the selected item as a dark pill.
+fn nav(ui: &mut egui::Ui, items: &[&str], sel: &mut usize) {
+    let t = &THEME;
+    egui::Frame::new()
+        .fill(white_a(128))
+        .stroke(Stroke::new(1.0, t.glass_edge))
+        .corner_radius(CornerRadius::same(30))
+        .inner_margin(6)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (i, name) in items.iter().enumerate() {
+                    let on = *sel == i;
+                    let fill = if on { t.ink } else { Color32::TRANSPARENT };
+                    let col = if on { Color32::WHITE } else { t.ink };
+                    let b = egui::Button::new(RichText::new(*name).size(16.0).color(col))
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(24))
+                        .min_size(egui::vec2(96.0, 38.0));
+                    if ui.add(b).clicked() {
+                        *sel = i;
+                    }
+                }
+            });
+        });
 }
 
 fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64; 10])]) -> bool {
@@ -163,11 +292,14 @@ fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64
         }
     });
     ui.horizontal(|ui| {
+        // EQ bands read from the 0 dB line, so no fill, and keep them short
+        ui.spacing_mut().slider_width = 110.0;
+        ui.visuals_mut().slider_trailing_fill = false;
         for (i, g) in gains.iter_mut().enumerate() {
             ui.vertical(|ui| {
                 let r = ui.add(egui::Slider::new(g, -12.0..=12.0).vertical().step_by(0.5).show_value(false));
-                ui.label(RichText::new(format!("{:+.0}", g)).size(11.0).color(THEME.mute));
-                ui.label(RichText::new(EQ_FREQS[i]).size(11.0).color(THEME.mute));
+                ui.label(RichText::new(format!("{:+.0}", g)).size(12.0).color(THEME.ink));
+                ui.label(RichText::new(EQ_FREQS[i]).size(12.0).color(THEME.soft));
                 if r.changed() {
                     changed = true;
                     eq["preset"] = json!("Custom");
@@ -185,27 +317,29 @@ impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let t = &THEME;
         let ctx = ui.ctx().clone();
+        paint_sky(ui);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(t.bg).inner_margin(18))
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(28, 22)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("40").size(28.0).strong().color(t.brand));
-                    ui.label(RichText::new("SimMixer").size(26.0).strong());
+                    ui.label(bold("40", 34.0).color(t.brand));
+                    ui.label(light("SimMixer", 34.0).color(t.ink));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(&self.saved_msg).color(t.mute));
+                        if !self.saved_msg.is_empty() {
+                            egui::Frame::new()
+                                .fill(t.glass)
+                                .stroke(Stroke::new(1.0, t.glass_edge))
+                                .corner_radius(CornerRadius::same(20))
+                                .inner_margin(egui::Margin::symmetric(14, 6))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&self.saved_msg).size(14.0).color(t.ink));
+                                });
+                        }
                     });
                 });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    for (i, name) in ["Knobs", "Mic", "Output"].iter().enumerate() {
-                        let sel = self.tab == i;
-                        let txt = RichText::new(*name).size(15.0).color(if sel { t.accent } else { t.mute });
-                        if ui.selectable_label(sel, txt).clicked() {
-                            self.tab = i;
-                        }
-                    }
-                });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                nav(ui, &["Knobs", "Mic", "Output"], &mut self.tab);
+                ui.add_space(14.0);
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                     0 => self.knobs_tab(ui),
                     1 => self.mic_tab(ui),
@@ -219,7 +353,7 @@ impl eframe::App for SettingsApp {
     }
 
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
+        THEME.sky_low.to_normalized_gamma_f32()
     }
 }
 
@@ -375,7 +509,7 @@ impl SettingsApp {
                     changed = true;
                 }
             });
-            ui.label(RichText::new("Knob at 100% plays at this many times full level; the limiter keeps it clean.").color(THEME.mute));
+            ui.label(RichText::new("Knob at 100% plays at this many times full level; the limiter keeps it clean.").color(THEME.soft));
         });
         if boost != boost_now {
             self.profile()["boost"] = json!(boost);
@@ -400,9 +534,8 @@ pub fn run() {
     let icon = image_from_ico();
     let mut vp = egui::ViewportBuilder::default()
         .with_title("SimMixer settings")
-        .with_inner_size([760.0, 720.0])
-        .with_min_inner_size([560.0, 420.0])
-        .with_transparent(true);
+        .with_inner_size([820.0, 760.0])
+        .with_min_inner_size([600.0, 460.0]);
     if let Some(i) = icon {
         vp = vp.with_icon(i);
     }
@@ -410,22 +543,8 @@ pub fn run() {
     let _ = eframe::run_native(
         "SimMixer settings",
         opts,
-        Box::new(|cc| {
-            glass(cc);
-            Ok(Box::new(SettingsApp::new(cc)))
-        }),
+        Box::new(|cc| Ok(Box::new(SettingsApp::new(cc)))),
     );
-}
-
-/// Windows 11 acrylic ("glass") behind the transparent window.
-fn glass(cc: &eframe::CreationContext<'_>) {
-    use raw_window_handle::HasWindowHandle;
-    if std::env::var("SIMMIXER_NO_GLASS").is_ok() {
-        return;
-    }
-    if let Ok(h) = cc.window_handle() {
-        let _ = window_vibrancy::apply_acrylic(&h, Some((12, 22, 40, 120)));
-    }
 }
 
 fn image_from_ico() -> Option<egui::IconData> {

@@ -11,8 +11,6 @@ serialport = "4"
 regex = "1"
 nnnoiseless = { version = "0.3", default-features = false }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
-window-vibrancy = "0.8"
-raw-window-handle = "0.6"
 
 [build-dependencies]
 embed-resource = "3"
