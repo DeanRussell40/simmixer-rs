@@ -7,6 +7,7 @@ mod config;
 mod dsp;
 mod engine;
 mod knobs;
+mod mic;
 mod wasapi;
 
 use engine::{ChanStats, ChannelDsp, Mixer};
@@ -75,6 +76,56 @@ fn main() {
         cinfo.push(info);
     }
     let mixer = Mixer::new(dsps, MAX_BLOCK);
+
+    // mic clean-up: G733 mic -> chain -> CABLE-D Input
+    let mic_info = Arc::new(Mutex::new(RenderInfo { mode: "off".into() }));
+    let mic_levels = Arc::new(Mutex::new((0.0f32, 0.0f32)));
+    if cfg.mic.on && !cfg.mic.source.is_empty() {
+        let st = Arc::new(ChanStats::new(1.0));
+        let (prod, cons) = rtrb::RingBuffer::<[f32; 2]>::new(dsp::HIST);
+        let info = Arc::new(Mutex::new(CaptureInfo { mode: "starting".into(), period_ms: 0.0 }));
+        {
+            let (src, st2, info2, stop2) = (cfg.mic.source.clone(), st.clone(), info.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("cap mic".into())
+                .spawn(move || wasapi::capture_thread(src, prod, st2, info2, stop2))
+                .unwrap();
+        }
+        let mut cush = ChannelDsp::new(st.clone(), cons, dsp::Eq::new(&[0.0; 10], false), mic::CHUNK);
+        let mut chain = mic::MicChain::new(&cfg.mic);
+        let mut fifo: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(20000);
+        let mut tmp = vec![[0.0f32; 2]; mic::CHUNK];
+        let levels = mic_levels.clone();
+        let fill = Box::new(move |out: &mut [[f32; 2]]| {
+            while fifo.len() < out.len() {
+                for fr in tmp.iter_mut() {
+                    *fr = [0.0; 2];
+                }
+                cush.render_add(&mut tmp, mic::CHUNK);
+                let mut x = [0.0f32; mic::CHUNK];
+                for (v, fr) in x.iter_mut().zip(tmp.iter()) {
+                    *v = 0.5 * (fr[0] + fr[1]);
+                }
+                chain.process(&mut x);
+                fifo.extend(x.iter());
+            }
+            for fr in out.iter_mut() {
+                let v = fifo.pop_front().unwrap_or(0.0);
+                *fr = [v, v];
+            }
+            if let Ok(mut l) = levels.try_lock() {
+                *l = (chain.level_in, chain.level_out);
+            }
+        });
+        let (dev, i2, s2) = (cfg.mic.out.clone(), mic_info.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("mic out".into())
+            .spawn(move || wasapi::simple_render_thread(dev, fill, i2, s2))
+            .unwrap();
+        names.push("Mic".into());
+        stats.push(st);
+        cinfo.push(info);
+    }
     let rst = Arc::new(RenderStats::default());
     let rinfo = Arc::new(Mutex::new(RenderInfo { mode: "starting".into() }));
     let tap = if tap_on {
@@ -116,6 +167,7 @@ fn main() {
         log_line(&log, &format!("opened    capture {n}: {} period {:.2} ms", i.mode, i.period_ms));
     }
     log_line(&log, &format!("knobs     {}", kstatus.lock().unwrap()));
+    log_line(&log, &format!("opened    mic out {}", mic_info.lock().unwrap().mode));
     let mut prev: Vec<[u64; 7]> = vec![[0; 7]; stats.len()];
     let mut rprev = [0u64; 5];
     let mut t_prev = wasapi::qpc_secs();
@@ -168,6 +220,8 @@ fn main() {
         ));
         let pc = percents.lock().unwrap();
         log_line(&log, &format!("knobs     {} {:?}", kstatus.lock().unwrap(), *pc));
+        let (li, lo) = *mic_levels.lock().unwrap();
+        log_line(&log, &format!("mic       {} | peak in {:.3} out {:.3}", mic_info.lock().unwrap().mode, li, lo));
     }
 }
 

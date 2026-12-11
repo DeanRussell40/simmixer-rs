@@ -501,6 +501,81 @@ fn run_render(
     }
 }
 
+/// A plain shared-mode render stream (used for the cleaned mic into
+/// CABLE-D). `fill` is called on the audio thread with the frames wanted.
+pub fn simple_render_thread(
+    device: String,
+    mut fill: Box<dyn FnMut(&mut [[f32; 2]]) + Send>,
+    info: Arc<Mutex<RenderInfo>>,
+    stop: Arc<AtomicBool>,
+) {
+    com_init();
+    let _mm = mmcss();
+    let mut buf = vec![[0.0f32; 2]; 9600];
+    while !stop.load(Relaxed) {
+        let r: windows::core::Result<()> = (|| unsafe {
+            let (dev, fname) = find_device(&device, true)?;
+            let ev = CreateEventW(None, false, false, None)?;
+            let mut client: Option<(IAudioClient, Fmt)> = None;
+            if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
+                let mix = c3.GetMixFormat()?;
+                let mw = std::ptr::read_unaligned(mix);
+                let mf = parse_mix(mix);
+                let (mut def, mut fund, mut minp, mut maxp) = (0u32, 0u32, 0u32, 0u32);
+                if mw.nSamplesPerSec == RATE
+                    && c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut minp, &mut maxp).is_ok()
+                    && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, minp, mix, None).is_ok()
+                {
+                    client = Some((c3.cast()?, mf));
+                }
+                CoTaskMemFree(Some(mix as *const _));
+            }
+            let (client, fmt) = match client {
+                Some(c) => c,
+                None => {
+                    let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+                    let want = make_fmt(2, SampleKind::F32);
+                    c.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                        0,
+                        0,
+                        &want as *const _ as *const WAVEFORMATEX,
+                        None,
+                    )?;
+                    (c, Fmt { ch: 2, kind: SampleKind::F32 })
+                }
+            };
+            client.SetEventHandle(ev)?;
+            let rc: IAudioRenderClient = client.GetService()?;
+            let total = client.GetBufferSize()?;
+            info.lock().unwrap().mode = format!("shared {:?} {}ch, buffer {} frames ({fname})", fmt.kind, fmt.ch, total);
+            client.Start()?;
+            while !stop.load(Relaxed) {
+                if WaitForSingleObject(ev, 200) != WAIT_OBJECT_0 {
+                    continue;
+                }
+                let n = (total - client.GetCurrentPadding()?) as usize;
+                if n == 0 {
+                    continue;
+                }
+                let n = n.min(buf.len());
+                fill(&mut buf[..n]);
+                let p = rc.GetBuffer(n as u32)?;
+                write_out(p, &buf[..n], fmt);
+                rc.ReleaseBuffer(n as u32, 0)?;
+            }
+            let _ = client.Stop();
+            let _ = CloseHandle(ev);
+            Ok(())
+        })();
+        if let Err(e) = r {
+            info.lock().unwrap().mode = format!("error: {e}");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
 fn bytes_per(k: SampleKind) -> usize {
     match k {
         SampleKind::I16 => 2,

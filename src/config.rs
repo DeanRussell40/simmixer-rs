@@ -12,7 +12,28 @@ pub struct ChannelCfg {
     pub direct: bool,
 }
 
+/// The mic clean-up settings ("mic" in simmixer.json).
+#[derive(Clone)]
+pub struct MicCfg {
+    pub on: bool,
+    pub source: String,
+    pub out: String,
+    pub hpf: bool,
+    pub nr_mode: String,
+    pub nr_mix: f64,
+    pub gate_on: bool,
+    pub gate_db: f64,
+    pub gain_db: f64,
+    pub limiter: bool,
+    pub leveller: bool,
+    pub bypass: bool,
+    pub eq_on: bool,
+    pub eq_gains: [f64; 10],
+    pub eq_headroom: bool,
+}
+
 pub struct Config {
+    pub mic: MicCfg,
     pub speakers: String,
     pub boost: f64,
     pub knob_port: Option<String>,
@@ -55,7 +76,34 @@ pub fn load() -> Result<Config, String> {
             direct: c["direct"].as_bool().unwrap_or(false),
         });
     }
+    let m = &v["mic"];
+    let mut mg = [0.0f64; 10];
+    if let Some(arr) = m["eq"]["gains"].as_array() {
+        for (i, x) in arr.iter().take(10).enumerate() {
+            mg[i] = x.as_f64().unwrap_or(0.0).clamp(-12.0, 12.0);
+        }
+    }
+    let mic = MicCfg {
+        on: m["on"].as_bool().unwrap_or(false),
+        // SIMMIXER_MIC_SOURCE lets a test feed known audio through the chain
+        source: std::env::var("SIMMIXER_MIC_SOURCE")
+            .unwrap_or_else(|_| m["source"].as_str().unwrap_or("").to_string()),
+        out: m["out"].as_str().unwrap_or("CABLE-D Input").to_string(),
+        hpf: m["hpf"].as_bool().unwrap_or(true),
+        nr_mode: m["nr_mode"].as_str().unwrap_or("neural").to_string(),
+        nr_mix: m["nr_mix"].as_f64().unwrap_or(100.0),
+        gate_on: m["gate_on"].as_bool().unwrap_or(true),
+        gate_db: m["gate_db"].as_f64().unwrap_or(-50.0),
+        gain_db: m["gain_db"].as_f64().unwrap_or(0.0),
+        limiter: m["limiter"].as_bool().unwrap_or(true),
+        leveller: m["leveller"].as_bool().unwrap_or(false),
+        bypass: m["bypass"].as_bool().unwrap_or(false),
+        eq_on: m["eq_on"].as_bool().unwrap_or(true),
+        eq_gains: mg,
+        eq_headroom: m["eq"]["headroom"].as_bool().unwrap_or(true),
+    };
     Ok(Config {
+        mic,
         speakers: v["speakers"].as_str().unwrap_or("").to_string(),
         boost: prof["boost"].as_f64().unwrap_or(2.5),
         knob_port: v["knob_port"].as_str().map(|s| s.to_string()),
