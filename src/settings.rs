@@ -760,6 +760,10 @@ impl SettingsApp {
                     root["popups"] = json!(pop);
                     changed = true;
                 }
+                let mut auto = crate::autostart::enabled();
+                if ui.checkbox(&mut auto, "Start SimMixer with Windows").changed() {
+                    let _ = crate::autostart::set(auto);
+                }
             });
         }
         ui.add_space(14.0);

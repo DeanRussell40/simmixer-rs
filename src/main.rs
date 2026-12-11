@@ -5,6 +5,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod autostart;
 mod config;
 mod dsp;
 mod engine;
