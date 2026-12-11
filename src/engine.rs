@@ -25,6 +25,8 @@ pub struct ChanStats {
     /// knob gain target (f32 bits), written by the knob thread
     pub gain_bits: AtomicU32,
     pub peak_bits: AtomicU32,
+    /// latest block's peak after the knob gain, for the live meter
+    pub level_bits: AtomicU32,
 }
 
 impl ChanStats {
@@ -239,6 +241,7 @@ impl ChannelDsp {
             st.peak_bits.store(pk.to_bits(), Relaxed);
         }
         let target = f32::from_bits(st.gain_bits.load(Relaxed));
+        st.level_bits.store((pk * target).to_bits(), Relaxed);
         self.gain.apply_add(target, out, mix);
         self.scratch = scratch;
     }

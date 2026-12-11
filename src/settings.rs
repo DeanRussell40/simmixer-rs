@@ -1,19 +1,19 @@
-//! Settings window (`simmixer-engine.exe --settings`). Edits simmixer.json in
-//! place, keeping every field it doesn't know about, and saves shortly after
-//! each change; the running engine applies EQ/boost/mic changes live and
-//! restarts itself only when devices change.
+//! Settings window (`simmixer-engine.exe --settings`), in Dean's Jarvis
+//! "glass and sky" look (docs/theme-glass-sky.md on the theme-spec branch).
+//! Edits simmixer.json in place, keeping every field it doesn't know about,
+//! and saves 150 ms after a change; the running engine applies EQ/boost/mic
+//! changes live and restarts itself only when devices change. Live levels
+//! and status come from simmixer_engine_status.json, written by the engine.
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-// ---- theme: the Jarvis "glass and sky" look (Jarvis rotating house page):
-// sky gradient, frosted white glass cards, slate ink, dark pill for the
-// selected item. Every colour lives here.
+// ---- theme ---------------------------------------------------------------
 pub struct Theme {
-    pub sky_top: Color32,
-    pub sky_mid: Color32,
-    pub sky_low: Color32,
+    pub night: bool,
+    pub sky: [Color32; 3],
     pub glass: Color32,
     pub glass_edge: Color32,
     pub field: Color32,
@@ -21,29 +21,75 @@ pub struct Theme {
     pub soft: Color32,
     pub line: Color32,
     pub accent: Color32,
-    pub lit: Color32,
+    pub pill: Color32,
+    pub pill_ink: Color32,
+    pub good: Color32,
+    pub warn: Color32,
     pub brand: Color32,
+    pub hills: [Color32; 3],
 }
 
 const fn white_a(a: u8) -> Color32 {
-    // premultiplied white at alpha a
     Color32::from_rgba_premultiplied(a, a, a, a)
 }
 
-pub const THEME: Theme = Theme {
-    sky_top: Color32::from_rgb(0x5a, 0xa7, 0xe6),
-    sky_mid: Color32::from_rgb(0xa9, 0xd4, 0xf5),
-    sky_low: Color32::from_rgb(0xe9, 0xf4, 0xfb),
+const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    // premultiply at compile time
+    Color32::from_rgba_premultiplied(
+        ((r as u16 * a as u16) / 255) as u8,
+        ((g as u16 * a as u16) / 255) as u8,
+        ((b as u16 * a as u16) / 255) as u8,
+        a,
+    )
+}
+
+const DAY: Theme = Theme {
+    night: false,
+    sky: [Color32::from_rgb(0x5a, 0xa7, 0xe6), Color32::from_rgb(0xa9, 0xd4, 0xf5), Color32::from_rgb(0xe9, 0xf4, 0xfb)],
     glass: white_a(107),      // rgba(255,255,255,.42)
     glass_edge: white_a(153), // rgba(255,255,255,.6)
     field: white_a(170),
     ink: Color32::from_rgb(0x1d, 0x2b, 0x36),
     soft: Color32::from_rgb(0x5d, 0x6f, 0x7e),
-    line: Color32::from_rgb(0xc9, 0xd6, 0xe0),
-    accent: Color32::from_rgb(0x3d, 0x8f, 0xd6),
-    lit: Color32::from_rgb(0xf5, 0xb2, 0x3c),
+    line: rgba(29, 43, 54, 38), // rgba(29,43,54,.15)
+    accent: Color32::from_rgb(0x1f, 0x7f, 0x9f),
+    pill: Color32::from_rgb(0x1d, 0x2b, 0x36),
+    pill_ink: Color32::WHITE,
+    good: Color32::from_rgb(0x2f, 0xa6, 0x6a),
+    warn: Color32::from_rgb(0xf5, 0xb2, 0x3c),
     brand: Color32::from_rgb(216, 16, 16),
+    hills: [Color32::from_rgb(0x8f, 0xb3, 0xc9), Color32::from_rgb(0x6f, 0x9a, 0x86), Color32::from_rgb(0x5c, 0x8a, 0x6c)],
 };
+
+const NIGHT: Theme = Theme {
+    night: true,
+    sky: [Color32::from_rgb(0x0b, 0x16, 0x33), Color32::from_rgb(0x1c, 0x31, 0x5c), Color32::from_rgb(0x35, 0x4f, 0x7c)],
+    glass: rgba(20, 30, 55, 107), // rgba(20,30,55,.42)
+    glass_edge: white_a(36),      // rgba(255,255,255,.14)
+    field: rgba(20, 30, 55, 170),
+    ink: Color32::from_rgb(0xee, 0xf4, 0xfb),
+    soft: Color32::from_rgb(0xa9, 0xbb, 0xd0),
+    line: white_a(38),
+    accent: Color32::from_rgb(0x7f, 0xc8, 0xe8),
+    pill: Color32::from_rgb(0xf5, 0xb2, 0x3c),
+    pill_ink: Color32::from_rgb(0x2a, 0x1a, 0x00),
+    good: Color32::from_rgb(0x9b, 0xe7, 0xbd),
+    warn: Color32::from_rgb(0xf5, 0xb2, 0x3c),
+    brand: Color32::from_rgb(230, 40, 40),
+    hills: [Color32::from_rgb(0x2a, 0x3d, 0x5a), Color32::from_rgb(0x22, 0x36, 0x3c), Color32::from_rgb(0x1b, 0x2e, 0x2b)],
+};
+
+static THEME_CELL: OnceLock<&'static Theme> = OnceLock::new();
+
+fn th() -> &'static Theme {
+    THEME_CELL.get_or_init(|| {
+        if let Ok(v) = std::env::var("SIMMIXER_THEME") {
+            return if v == "night" { &NIGHT } else { &DAY };
+        }
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        if t.wHour >= 19 || t.wHour < 6 { &NIGHT } else { &DAY }
+    })
+}
 
 const EQ_FREQS: [&str; 10] = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 const EQ_BUILTIN: [(&str, [f64; 10]); 6] = [
@@ -60,6 +106,7 @@ const EQ_MIC: [(&str, [f64; 10]); 4] = [
     ("Warm and clear", [0.0, 0.0, 2.0, 3.0, 1.0, 1.0, 2.0, -1.0, -4.0, -7.0]),
     ("Broadcast", [0.0, 0.0, 3.0, 2.0, 0.0, 1.0, 2.0, 1.0, -2.0, -4.0]),
 ];
+const TABS: [&str; 5] = ["Mixer", "EQ", "Mic", "Devices", "Health"];
 
 struct Devices {
     outputs: Vec<String>,
@@ -71,11 +118,19 @@ pub struct SettingsApp {
     dirty_at: Option<Instant>,
     devices: Devices,
     tab: usize,
+    eq_chan: usize,
     saved_msg: String,
+    status: Value,
+    status_fresh: bool,
+    status_read: Instant,
 }
 
 fn json_path() -> std::path::PathBuf {
     crate::config::home().join("simmixer.json")
+}
+
+fn status_path() -> std::path::PathBuf {
+    crate::config::home().join("simmixer_engine_status.json")
 }
 
 impl SettingsApp {
@@ -90,7 +145,21 @@ impl SettingsApp {
             outputs: crate::wasapi::list_devices(true).into_iter().filter(|n| !looks_like_cable(n)).collect(),
             inputs: crate::wasapi::list_devices(false),
         };
-        SettingsApp { root, dirty_at: None, devices, tab: 0, saved_msg: String::new() }
+        let mut app = SettingsApp {
+            root,
+            dirty_at: None,
+            devices,
+            tab: 0,
+            eq_chan: 0,
+            saved_msg: String::new(),
+            status: Value::Null,
+            status_fresh: false,
+            status_read: Instant::now() - Duration::from_secs(10),
+        };
+        if let Ok(t) = std::env::var("SIMMIXER_SETTINGS_TAB") {
+            app.tab = t.parse().unwrap_or(0).min(TABS.len() - 1);
+        }
+        app
     }
 
     fn profile(&mut self) -> &mut Value {
@@ -111,9 +180,30 @@ impl SettingsApp {
                 let ok = serde_json::to_string_pretty(&self.root)
                     .ok()
                     .is_some_and(|s| std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, &p).is_ok());
-                self.saved_msg = if ok { "Saved - applied to the engine".into() } else { "Could not save simmixer.json".into() };
+                self.saved_msg = if ok { "Saved".into() } else { "Could not save simmixer.json".into() };
             }
         }
+    }
+
+    fn read_status(&mut self) {
+        if self.status_read.elapsed() < Duration::from_millis(200) {
+            return;
+        }
+        self.status_read = Instant::now();
+        let p = status_path();
+        let fresh = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(3));
+        self.status_fresh = fresh;
+        if let Some(v) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            self.status = v;
+        }
+    }
+
+    fn chan_status(&self, knob: u64) -> Option<&Value> {
+        self.status["channels"].as_array()?.iter().find(|c| c["knob"].as_u64() == Some(knob))
     }
 }
 
@@ -122,21 +212,26 @@ fn looks_like_cable(n: &str) -> bool {
     l.contains("cable") || l.contains("vb-audio")
 }
 
-/// Segoe UI (Windows' own) for text and Segoe UI Light for headings, the
-/// closest built-in match to the Jarvis page's Atkinson Hyperlegible/Outfit.
+// ---- fonts and style ----------------------------------------------------
+
+/// The Jarvis fonts if bundled (assets/fonts), else Windows' Segoe UI.
 fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
-    let dir = std::path::Path::new(r"C:\Windows\Fonts");
-    for (name, file) in [("text", "segoeui.ttf"), ("light", "segoeuil.ttf"), ("bold", "seguisb.ttf")] {
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
-            f.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    let win = std::path::Path::new(r"C:\Windows\Fonts");
+    let bundled: [(&str, Option<&'static [u8]>); 3] = [("text", bundled_font("text")), ("light", bundled_font("light")), ("bold", bundled_font("bold"))];
+    let fallback = [("text", "segoeui.ttf"), ("light", "segoeuil.ttf"), ("bold", "seguisb.ttf")];
+    for ((name, b), (_, file)) in bundled.iter().zip(fallback) {
+        let data = match b {
+            Some(bytes) => Some(egui::FontData::from_static(bytes)),
+            None => std::fs::read(win.join(file)).ok().map(egui::FontData::from_owned),
+        };
+        if let Some(d) = data {
+            f.font_data.insert((*name).into(), std::sync::Arc::new(d));
         }
     }
     if f.font_data.contains_key("text") {
         f.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "text".into());
     }
-    // the named families must always exist; any missing font falls back to
-    // the normal text fonts rather than drawing empty boxes
     let base = f.families[&egui::FontFamily::Proportional].clone();
     for fam in ["light", "bold"] {
         let mut list: Vec<String> = Vec::new();
@@ -149,6 +244,11 @@ fn fonts(ctx: &egui::Context) {
     ctx.set_fonts(f);
 }
 
+/// Outfit / Atkinson Hyperlegible, compiled in when assets/fonts has them.
+fn bundled_font(_which: &str) -> Option<&'static [u8]> {
+    None
+}
+
 fn light(s: impl Into<String>, size: f32) -> RichText {
     RichText::new(s).size(size).family(egui::FontFamily::Name("light".into()))
 }
@@ -159,36 +259,36 @@ fn bold(s: impl Into<String>, size: f32) -> RichText {
 
 fn style(ctx: &egui::Context) {
     fonts(ctx);
-    let t = &THEME;
-    let mut v = egui::Visuals::light();
+    let t = th();
+    let mut v = if t.night { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = Color32::TRANSPARENT;
-    v.window_fill = Color32::from_rgb(0xf4, 0xf8, 0xfb);
-    v.window_stroke = Stroke::new(1.0, t.line);
+    v.window_fill = if t.night { Color32::from_rgb(0x1b, 0x28, 0x46) } else { Color32::from_rgb(0xf4, 0xf8, 0xfb) };
+    v.window_stroke = Stroke::new(1.0, t.glass_edge);
     v.window_corner_radius = CornerRadius::same(16);
     v.menu_corner_radius = CornerRadius::same(14);
     v.extreme_bg_color = t.field;
     v.override_text_color = Some(t.ink);
     v.hyperlink_color = t.accent;
-    v.selection.bg_fill = t.ink;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.selection.bg_fill = t.pill;
+    v.selection.stroke = Stroke::new(1.0, t.pill_ink);
+    v.handle_shape = egui::style::HandleShape::Circle;
     let round = CornerRadius::same(18);
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = round;
     }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgba_premultiplied(29, 43, 54, 38));
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.line);
     v.widgets.inactive.bg_fill = t.field;
     v.widgets.inactive.weak_bg_fill = t.field;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.glass_edge);
     v.widgets.inactive.fg_stroke = Stroke::new(1.5, t.ink);
-    v.widgets.hovered.bg_fill = Color32::WHITE;
-    v.widgets.hovered.weak_bg_fill = Color32::WHITE;
+    v.widgets.hovered.bg_fill = t.field;
+    v.widgets.hovered.weak_bg_fill = t.field;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.accent);
     v.widgets.hovered.fg_stroke = Stroke::new(1.5, t.ink);
-    v.widgets.active.bg_fill = t.ink;
-    v.widgets.active.weak_bg_fill = t.ink;
-    v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    v.widgets.active.bg_fill = t.pill;
+    v.widgets.active.weak_bg_fill = t.pill;
+    v.widgets.active.fg_stroke = Stroke::new(1.5, t.pill_ink);
     v.slider_trailing_fill = true;
-    v.handle_shape = egui::style::HandleShape::Circle;
     ctx.all_styles_mut(|s| {
         s.visuals = v.clone();
         s.spacing.item_spacing = egui::vec2(10.0, 9.0);
@@ -204,13 +304,14 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-/// The sky behind everything: the Jarvis gradient plus a few soft clouds.
+// ---- the sky ---------------------------------------------------------------
+
 fn paint_sky(ui: &egui::Ui) {
-    let t = &THEME;
+    let t = th();
     let r = ui.ctx().content_rect();
     let p = ui.painter();
     let mut mesh = egui::Mesh::default();
-    let stops = [(0.0, t.sky_top), (0.55, t.sky_mid), (1.0, t.sky_low)];
+    let stops = [(0.0, t.sky[0]), (0.55, t.sky[1]), (1.0, t.sky[2])];
     for w in stops.windows(2) {
         let (y0, c0) = w[0];
         let (y1, c1) = w[1];
@@ -225,64 +326,144 @@ fn paint_sky(ui: &egui::Ui) {
         mesh.add_triangle(i + 1, i + 3, i + 2);
     }
     p.add(egui::Shape::mesh(mesh));
-    let cloud = white_a(150);
-    for (cx, cy, rx, ry) in [(0.62, 0.07, 120.0, 18.0), (0.67, 0.058, 64.0, 20.0), (0.90, 0.115, 110.0, 16.0), (0.87, 0.104, 56.0, 18.0)] {
+    // sun glow (day) or a soft moon (night), top right
+    let sun = egui::pos2(r.left() + r.width() * 0.82, r.top() + r.height() * 0.07);
+    let (glow, steps, radius) = if t.night { ((210, 225, 255), 14, 160.0) } else { ((255, 246, 200), 22, 300.0) };
+    for i in (1..=steps).rev() {
+        let f = i as f32 / steps as f32;
+        let a = ((1.0 - f) * (1.0 - f) * if t.night { 26.0 } else { 60.0 }) as u8;
+        p.circle_filled(sun, radius * f, rgba_rt(glow.0, glow.1, glow.2, a));
+    }
+    if t.night {
+        p.circle_filled(sun, 16.0, Color32::from_rgb(0xee, 0xf4, 0xfb));
+    }
+    // clouds
+    let cloud = if t.night { white_a(28) } else { white_a(150) };
+    for (cx, cy, rx, ry) in [(0.55, 0.07, 120.0, 18.0), (0.60, 0.058, 64.0, 20.0), (0.93, 0.15, 110.0, 16.0), (0.90, 0.14, 56.0, 18.0)] {
         let c = egui::pos2(r.left() + r.width() * cx, r.top() + r.height() * cy);
         p.add(egui::Shape::ellipse_filled(c, egui::vec2(rx, ry), cloud));
     }
+    // three layered hills along the bottom, like the Jarvis page
+    for (k, (base, amp, phase)) in [(0.84, 22.0, 0.3), (0.89, 18.0, 1.7), (0.94, 12.0, 3.1)].iter().enumerate() {
+        let mut pts = Vec::new();
+        let n = 48;
+        for i in 0..=n {
+            let x = r.left() + r.width() * i as f32 / n as f32;
+            let u = i as f32 / n as f32 * std::f32::consts::TAU;
+            let y = r.top() + r.height() * base + amp * (u * 1.3 + phase).sin() + amp * 0.5 * (u * 2.7 + phase * 2.0).sin();
+            pts.push(egui::pos2(x, y));
+        }
+        pts.push(egui::pos2(r.right(), r.bottom()));
+        pts.push(egui::pos2(r.left(), r.bottom()));
+        let mut m = egui::Mesh::default();
+        let c = t.hills[k];
+        let bottom_l = pts.len() as u32 - 1;
+        for (i, q) in pts.iter().enumerate() {
+            m.colored_vertex(*q, c);
+            let _ = i;
+        }
+        // fan from each top point down to the bottom edge
+        for i in 0..n as u32 {
+            let a = i;
+            let b = i + 1;
+            let bl = m.vertices.len() as u32;
+            m.colored_vertex(egui::pos2(pts[i as usize].x, r.bottom()), c);
+            m.colored_vertex(egui::pos2(pts[b as usize].x, r.bottom()), c);
+            m.add_triangle(a, b, bl);
+            m.add_triangle(b, bl + 1, bl);
+        }
+        let _ = bottom_l;
+        p.add(egui::Shape::mesh(m));
+    }
 }
 
-fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let t = &THEME;
+fn rgba_rt(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+// ---- building blocks ------------------------------------------------------
+
+fn glass_frame(radius: u8) -> egui::Frame {
+    let t = th();
     egui::Frame::new()
         .fill(t.glass)
         .stroke(Stroke::new(1.0, t.glass_edge))
-        .corner_radius(CornerRadius::same(26))
-        .inner_margin(egui::Margin::symmetric(26, 20))
+        .corner_radius(CornerRadius::same(radius))
         .shadow(egui::Shadow { offset: [0, 14], blur: 36, spread: 0, color: Color32::from_rgba_premultiplied(20, 40, 60, 40) })
+}
+
+fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    glass_frame(28)
+        .inner_margin(egui::Margin::symmetric(26, 20))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(light(title, 24.0).color(t.ink));
-            ui.add_space(6.0);
+            if !title.is_empty() {
+                ui.label(light(title, 24.0).color(th().ink));
+                ui.add_space(6.0);
+            }
             add(ui)
         })
         .inner
 }
 
 /// The Jarvis nav: a glass pill with the selected item as a dark pill.
-fn nav(ui: &mut egui::Ui, items: &[&str], sel: &mut usize) {
-    let t = &THEME;
-    egui::Frame::new()
-        .fill(white_a(128))
-        .stroke(Stroke::new(1.0, t.glass_edge))
-        .corner_radius(CornerRadius::same(30))
-        .inner_margin(6)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, name) in items.iter().enumerate() {
-                    let on = *sel == i;
-                    let fill = if on { t.ink } else { Color32::TRANSPARENT };
-                    let col = if on { Color32::WHITE } else { t.ink };
-                    let b = egui::Button::new(RichText::new(*name).size(16.0).color(col))
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(24))
-                        .min_size(egui::vec2(96.0, 38.0));
-                    if ui.add(b).clicked() {
-                        *sel = i;
-                    }
+fn pills(ui: &mut egui::Ui, items: &[String], sel: &mut usize) -> bool {
+    let t = th();
+    let mut changed = false;
+    glass_frame(30).inner_margin(6).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for (i, name) in items.iter().enumerate() {
+                let on = *sel == i;
+                let b = egui::Button::new(RichText::new(name).size(16.0).color(if on { t.pill_ink } else { t.ink }))
+                    .fill(if on { t.pill } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(24))
+                    .min_size(egui::vec2(88.0, 38.0));
+                if ui.add(b).clicked() && !on {
+                    *sel = i;
+                    changed = true;
                 }
-            });
+            }
         });
+    });
+    changed
+}
+
+fn status_pill(ui: &mut egui::Ui, ok: bool, text: &str) {
+    let t = th();
+    glass_frame(30).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            let c = if ok { t.good } else { t.warn };
+            ui.painter().circle_filled(rect.center(), 9.0, c.gamma_multiply(0.25));
+            ui.painter().circle_filled(rect.center(), 6.0, c);
+            ui.label(RichText::new(text).size(15.0).color(if ok && !t.night { Color32::from_rgb(0x25, 0x6b, 0x46) } else { t.ink }));
+        });
+    });
+}
+
+fn meter(ui: &mut egui::Ui, level_db: f64) {
+    let t = th();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), t.line);
+    let frac = ((level_db + 60.0) / 60.0).clamp(0.0, 1.0) as f32;
+    if frac > 0.0 {
+        let mut fr = rect;
+        fr.set_width(rect.width() * frac);
+        let c = if level_db > -3.0 { t.brand } else if level_db > -12.0 { t.warn } else { t.good };
+        p.rect_filled(fr, CornerRadius::same(5), c);
+    }
 }
 
 fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64; 10])]) -> bool {
+    let t = th();
     let mut changed = false;
     let mut gains: Vec<f64> = (0..10).map(|i| eq["gains"][i].as_f64().unwrap_or(0.0)).collect();
     let cur = eq["preset"].as_str().unwrap_or("Custom").to_string();
     ui.horizontal(|ui| {
-        ui.label("EQ");
-        egui::ComboBox::from_id_salt(format!("{id}-preset")).selected_text(&cur).show_ui(ui, |ui| {
+        ui.label("Preset");
+        egui::ComboBox::from_id_salt(format!("{id}-preset")).width(200.0).selected_text(&cur).show_ui(ui, |ui| {
             for (name, g) in presets {
                 if ui.selectable_label(cur == *name, *name).clicked() {
                     gains = g.to_vec();
@@ -297,15 +478,16 @@ fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64
             changed = true;
         }
     });
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        // EQ bands read from the 0 dB line, so no fill, and keep them short
-        ui.spacing_mut().slider_width = 110.0;
+        ui.spacing_mut().slider_width = 150.0;
         ui.visuals_mut().slider_trailing_fill = false;
         for (i, g) in gains.iter_mut().enumerate() {
             ui.vertical(|ui| {
+                ui.set_width(48.0);
                 let r = ui.add(egui::Slider::new(g, -12.0..=12.0).vertical().step_by(0.5).show_value(false));
-                ui.label(RichText::new(format!("{:+.0}", g)).size(12.0).color(THEME.ink));
-                ui.label(RichText::new(EQ_FREQS[i]).size(12.0).color(THEME.soft));
+                ui.label(light(format!("{:+.0}", g), 20.0).color(t.ink));
+                ui.label(RichText::new(EQ_FREQS[i]).size(12.0).color(t.soft));
                 if r.changed() {
                     changed = true;
                     eq["preset"] = json!("Custom");
@@ -319,106 +501,160 @@ fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64
     changed
 }
 
+// ---- the window ----------------------------------------------------------
+
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let t = &THEME;
+        let t = th();
         let ctx = ui.ctx().clone();
+        self.read_status();
         paint_sky(ui);
+
+        egui::Panel::bottom("nav")
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 18 }))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    let names: Vec<String> = TABS.iter().map(|s| s.to_string()).collect();
+                    let w = 96.0 * TABS.len() as f32 + 12.0;
+                    ui.allocate_ui(egui::vec2(w, 52.0), |ui| {
+                        pills(ui, &names, &mut self.tab);
+                    });
+                });
+            });
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(28, 22)))
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 6 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(bold("40", 34.0).color(t.brand));
-                    ui.label(light("SimMixer", 34.0).color(t.ink));
+                    ui.label(bold("40", 36.0).color(t.brand));
+                    ui.label(light("SimMixer", 36.0).color(t.ink));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (ok, text) = if !self.status_fresh {
+                            (false, "Engine not running".to_string())
+                        } else {
+                            (self.status["ok"].as_bool().unwrap_or(false), self.status["status"].as_str().unwrap_or("").to_string())
+                        };
+                        status_pill(ui, ok, &text);
                         if !self.saved_msg.is_empty() {
-                            egui::Frame::new()
-                                .fill(t.glass)
-                                .stroke(Stroke::new(1.0, t.glass_edge))
-                                .corner_radius(CornerRadius::same(20))
-                                .inner_margin(egui::Margin::symmetric(14, 6))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(&self.saved_msg).size(14.0).color(t.ink));
-                                });
+                            ui.label(RichText::new(&self.saved_msg).size(14.0).color(t.soft));
                         }
                     });
                 });
-                ui.add_space(10.0);
-                nav(ui, &["Knobs", "Mic", "Output"], &mut self.tab);
                 ui.add_space(14.0);
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    0 => self.knobs_tab(ui),
-                    1 => self.mic_tab(ui),
-                    _ => self.output_tab(ui),
+                    0 => self.mixer_tab(ui),
+                    1 => self.eq_tab(ui),
+                    2 => self.mic_tab(ui),
+                    3 => self.devices_tab(ui),
+                    _ => self.health_tab(ui),
                 });
             });
         self.save_if_due();
-        if self.dirty_at.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(60));
-        }
+        ctx.request_repaint_after(Duration::from_millis(if self.dirty_at.is_some() { 60 } else { 120 }));
     }
 
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
-        THEME.sky_low.to_normalized_gamma_f32()
+        th().sky[2].to_normalized_gamma_f32()
     }
 }
 
 impl SettingsApp {
-    fn knobs_tab(&mut self, ui: &mut egui::Ui) {
-        let inputs = self.devices.inputs.clone();
-        let n = self.profile()["channels"].as_array().map(|a| a.len()).unwrap_or(0);
-        for i in 0..n {
-            let mut changed = false;
-            let knob = self.profile()["channels"][i]["knob"].as_u64().unwrap_or(0);
-            let title = format!("Knob {knob}");
-            let ch = &mut self.profile()["channels"][i];
-            card(ui, &title, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    let mut name = ch["name"].as_str().unwrap_or("").to_string();
-                    if ui.add(egui::TextEdit::singleline(&mut name).desired_width(200.0)).changed() {
-                        ch["name"] = json!(name);
-                        changed = true;
-                    }
-                    ui.label("Source");
-                    let cur = ch["source"].as_str().unwrap_or("").to_string();
-                    egui::ComboBox::from_id_salt(format!("src{i}")).width(260.0).selected_text(&cur).show_ui(ui, |ui| {
-                        for d in inputs.iter().filter(|d| looks_like_cable(d)) {
-                            if ui.selectable_label(d.starts_with(&cur), d).clicked() {
-                                ch["source"] = json!(d);
-                                changed = true;
-                            }
-                        }
+    fn channels(&mut self) -> Vec<(u64, String, String, String)> {
+        self.profile()["channels"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| {
+                        (
+                            c["knob"].as_u64().unwrap_or(0),
+                            c["name"].as_str().unwrap_or("").to_string(),
+                            c["source"].as_str().unwrap_or("").to_string(),
+                            c["eq"]["preset"].as_str().unwrap_or("Flat").to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Four glass cards: big thin knob number, live meter, EQ preset, cable.
+    fn mixer_tab(&mut self, ui: &mut egui::Ui) {
+        let t = th();
+        let chans = self.channels();
+        let cols = if ui.available_width() > 640.0 { 2 } else { 1 };
+        let w = (ui.available_width() - 16.0 * (cols as f32 - 1.0)) / cols as f32;
+        for row in chans.chunks(cols) {
+            ui.horizontal(|ui| {
+                for (knob, name, source, preset) in row {
+                    let st = self.chan_status(*knob).cloned().unwrap_or(Value::Null);
+                    ui.allocate_ui(egui::vec2(w, 200.0), |ui| {
+                        card(ui, "", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(light(name, 24.0).color(t.ink));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("Knob {knob}")).size(14.0).color(t.soft));
+                                });
+                            });
+                            let pct = st["percent"].as_i64();
+                            ui.horizontal(|ui| {
+                                ui.label(light(pct.map(|p| p.to_string()).unwrap_or("-".into()), 64.0).color(t.ink));
+                                ui.label(light("%", 26.0).color(t.soft));
+                            });
+                            meter(ui, st["level_db"].as_f64().unwrap_or(-60.0));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("EQ  {preset}")).size(14.0).color(t.soft));
+                            ui.label(RichText::new(source.trim_end_matches(" (VB-Audio Virtual").trim_end_matches(" (VB-Audio Cable")).size(14.0).color(t.soft));
+                        });
                     });
-                });
-                if ch["eq"].is_null() {
-                    ch["eq"] = json!({"preset": "Flat", "gains": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "headroom": true});
-                }
-                if eq_editor(ui, &format!("eq{i}"), &mut ch["eq"], &EQ_BUILTIN) {
-                    changed = true;
                 }
             });
-            ui.add_space(10.0);
-            if changed {
-                self.touch();
+            ui.add_space(14.0);
+        }
+    }
+
+    fn eq_tab(&mut self, ui: &mut egui::Ui) {
+        let chans = self.channels();
+        if chans.is_empty() {
+            return;
+        }
+        let names: Vec<String> = chans.iter().map(|c| c.1.clone()).collect();
+        self.eq_chan = self.eq_chan.min(chans.len() - 1);
+        pills(ui, &names, &mut self.eq_chan);
+        ui.add_space(12.0);
+        let i = self.eq_chan;
+        let mut changed = false;
+        let title = format!("{} EQ", names[i]);
+        let ch = &mut self.profile()["channels"][i];
+        if ch["eq"].is_null() {
+            ch["eq"] = json!({"preset": "Flat", "gains": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "headroom": true});
+        }
+        card(ui, &title, |ui| {
+            if eq_editor(ui, &format!("eq{i}"), &mut ch["eq"], &EQ_BUILTIN) {
+                changed = true;
             }
+        });
+        if changed {
+            self.touch();
         }
     }
 
     fn mic_tab(&mut self, ui: &mut egui::Ui) {
+        let t = th();
         let inputs = self.devices.inputs.clone();
+        let (lin, lout) = (self.status["mic"]["in"].as_f64().unwrap_or(0.0), self.status["mic"]["out"].as_f64().unwrap_or(0.0));
         let mut changed = false;
         let m = &mut self.root["mic"];
-        card(ui, "Microphone clean-up", |ui| {
+        card(ui, "Microphone", |ui| {
             let mut on = m["on"].as_bool().unwrap_or(false);
-            if ui.checkbox(&mut on, "On (cleaned mic goes to CABLE-D for iRacing / Discord)").changed() {
+            if ui.checkbox(&mut on, "Clean up my mic (to CABLE-D for iRacing and Discord)").changed() {
                 m["on"] = json!(on);
                 changed = true;
             }
             ui.horizontal(|ui| {
                 ui.label("Mic");
                 let cur = m["source"].as_str().unwrap_or("").to_string();
-                egui::ComboBox::from_id_salt("micsrc").width(320.0).selected_text(&cur).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("micsrc").width(340.0).selected_text(&cur).show_ui(ui, |ui| {
                     for d in inputs.iter().filter(|d| !looks_like_cable(d)) {
                         if ui.selectable_label(*d == cur, d).clicked() {
                             m["source"] = json!(d);
@@ -427,10 +663,18 @@ impl SettingsApp {
                     }
                 });
             });
+            let db = |v: f64| if v > 1e-5 { (20.0 * v.log10()).max(-60.0) } else { -60.0 };
+            ui.label(RichText::new("Your voice in").size(13.0).color(t.soft));
+            meter(ui, db(lin));
+            ui.label(RichText::new("After clean-up").size(13.0).color(t.soft));
+            meter(ui, db(lout));
+        });
+        ui.add_space(14.0);
+        card(ui, "Clean-up", |ui| {
             let mut slider = |ui: &mut egui::Ui, key: &str, label: &str, lo: f64, hi: f64, step: f64, unit: &str, def: f64| {
                 let mut v = m[key].as_f64().unwrap_or(def);
                 ui.horizontal(|ui| {
-                    ui.label(label);
+                    ui.add_sized([170.0, 24.0], egui::Label::new(label));
                     if ui.add(egui::Slider::new(&mut v, lo..=hi).step_by(step).suffix(unit)).changed() {
                         m[key] = json!(v);
                         changed = true;
@@ -439,7 +683,7 @@ impl SettingsApp {
             };
             slider(ui, "gain_db", "Gain", -12.0, 24.0, 0.5, " dB", 0.0);
             slider(ui, "gate_db", "Gate opens above", -80.0, -20.0, 1.0, " dB", -50.0);
-            slider(ui, "nr_mix", "Noise removal strength", 0.0, 100.0, 5.0, " %", 100.0);
+            slider(ui, "nr_mix", "Noise removal", 0.0, 100.0, 5.0, " %", 100.0);
             let mut toggle = |ui: &mut egui::Ui, key: &str, label: &str, def: bool| {
                 let mut b = m[key].as_bool().unwrap_or(def);
                 if ui.checkbox(&mut b, label).changed() {
@@ -451,13 +695,16 @@ impl SettingsApp {
                 toggle(ui, "gate_on", "Gate", true);
                 toggle(ui, "leveller", "Leveller", false);
                 toggle(ui, "limiter", "Limiter", true);
-                toggle(ui, "hpf", "Cut rumble below 80 Hz", true);
+                toggle(ui, "hpf", "Cut rumble", true);
                 toggle(ui, "eq_on", "EQ", true);
                 toggle(ui, "bypass", "Bypass (plain mic)", false);
             });
-            if m["eq"].is_null() {
-                m["eq"] = json!({"preset": "Flat", "gains": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "headroom": false});
-            }
+        });
+        ui.add_space(14.0);
+        if m["eq"].is_null() {
+            m["eq"] = json!({"preset": "Flat", "gains": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "headroom": false});
+        }
+        card(ui, "Mic EQ", |ui| {
             if eq_editor(ui, "miceq", &mut m["eq"], &EQ_MIC) {
                 changed = true;
             }
@@ -467,62 +714,131 @@ impl SettingsApp {
         }
     }
 
-    fn output_tab(&mut self, ui: &mut egui::Ui) {
+    fn devices_tab(&mut self, ui: &mut egui::Ui) {
+        let t = th();
         let outputs = self.devices.outputs.clone();
+        let inputs = self.devices.inputs.clone();
         let mut changed = false;
         let boost_now = self.profile()["boost"].as_f64().unwrap_or(2.5);
-        let root = &mut self.root;
-        card(ui, "Headset", |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Play through");
-                let cur = root["speakers"].as_str().unwrap_or("").to_string();
-                egui::ComboBox::from_id_salt("spk").width(320.0).selected_text(&cur).show_ui(ui, |ui| {
-                    for d in &outputs {
-                        if ui.selectable_label(*d == cur, d).clicked() {
-                            root["speakers"] = json!(d);
+        {
+            let root = &mut self.root;
+            card(ui, "Headset", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Play through");
+                    let cur = root["speakers"].as_str().unwrap_or("").to_string();
+                    egui::ComboBox::from_id_salt("spk").width(340.0).selected_text(&cur).show_ui(ui, |ui| {
+                        for d in &outputs {
+                            if ui.selectable_label(*d == cur, d).clicked() {
+                                root["speakers"] = json!(d);
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+                let mut ex = root["engine_exclusive_out"].as_bool().unwrap_or(true);
+                if ui.checkbox(&mut ex, "Exclusive output (lowest delay)").changed() {
+                    root["engine_exclusive_out"] = json!(ex);
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Output buffer");
+                    let cur = root["engine_period_ms"].as_f64();
+                    for (lab, v) in [("Smallest", None), ("5 ms", Some(5.0)), ("10 ms", Some(10.0))] {
+                        if ui.selectable_label(cur == v, lab).clicked() {
+                            root["engine_period_ms"] = match v {
+                                Some(x) => json!(x),
+                                None => Value::Null,
+                            };
                             changed = true;
                         }
                     }
                 });
-            });
-            let mut ex = root["engine_exclusive_out"].as_bool().unwrap_or(true);
-            if ui.checkbox(&mut ex, "Exclusive output (lowest delay; other apps can't play straight to the headset)").changed() {
-                root["engine_exclusive_out"] = json!(ex);
-                changed = true;
-            }
-            ui.horizontal(|ui| {
-                ui.label("Output buffer");
-                let cur = root["engine_period_ms"].as_f64();
-                for (lab, v) in [("Smallest", None), ("5 ms", Some(5.0)), ("10 ms", Some(10.0))] {
-                    if ui.selectable_label(cur == v, lab).clicked() {
-                        root["engine_period_ms"] = match v { Some(x) => json!(x), None => Value::Null };
-                        changed = true;
-                    }
+                let mut pop = root["popups"].as_bool().unwrap_or(true);
+                if ui.checkbox(&mut pop, "Show the level popup when a knob turns").changed() {
+                    root["popups"] = json!(pop);
+                    changed = true;
                 }
             });
-            let mut pop = root["popups"].as_bool().unwrap_or(true);
-            if ui.checkbox(&mut pop, "Show the level popup when a knob turns").changed() {
-                root["popups"] = json!(pop);
-                changed = true;
-            }
-        });
-        ui.add_space(10.0);
+        }
+        ui.add_space(14.0);
+        let n = self.profile()["channels"].as_array().map(|a| a.len()).unwrap_or(0);
+        let mut knob_changes = false;
+        {
+            let prof = self.profile();
+            card(ui, "Knobs", |ui| {
+                for i in 0..n {
+                    let ch = &mut prof["channels"][i];
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}", ch["knob"].as_u64().unwrap_or(0))).size(14.0).color(t.soft));
+                        let mut name = ch["name"].as_str().unwrap_or("").to_string();
+                        if ui.add(egui::TextEdit::singleline(&mut name).desired_width(170.0)).changed() {
+                            ch["name"] = json!(name);
+                            knob_changes = true;
+                        }
+                        let cur = ch["source"].as_str().unwrap_or("").to_string();
+                        egui::ComboBox::from_id_salt(format!("src{i}")).width(280.0).selected_text(&cur).show_ui(ui, |ui| {
+                            for d in inputs.iter().filter(|d| looks_like_cable(d)) {
+                                if ui.selectable_label(d.starts_with(&cur), d).clicked() {
+                                    ch["source"] = json!(d);
+                                    knob_changes = true;
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        ui.add_space(14.0);
         let mut boost = boost_now;
         card(ui, "Loudness", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Boost");
-                if ui.add(egui::Slider::new(&mut boost, 1.0..=6.0).step_by(0.5)).changed() {
-                    changed = true;
-                }
+                ui.add(egui::Slider::new(&mut boost, 1.0..=6.0).step_by(0.5));
             });
-            ui.label(RichText::new("Knob at 100% plays at this many times full level; the limiter keeps it clean.").color(THEME.soft));
+            ui.label(RichText::new("Knob at 100% plays this many times louder; the limiter keeps it clean.").size(14.0).color(t.soft));
         });
         if boost != boost_now {
             self.profile()["boost"] = json!(boost);
+            changed = true;
         }
-        if changed {
+        if changed || knob_changes {
             self.touch();
         }
+    }
+
+    fn health_tab(&mut self, ui: &mut egui::Ui) {
+        let t = th();
+        let s = self.status.clone();
+        card(ui, "Engine", |ui| {
+            if !self.status_fresh {
+                ui.label(RichText::new("The engine isn't running. Start it from the Start menu or the tray.").color(t.warn));
+                return;
+            }
+            let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                ui.horizontal(|ui| {
+                    ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new(k).color(t.soft)));
+                    ui.label(v);
+                });
+            };
+            row(ui, "Version", s["version"].as_str().unwrap_or("").to_string());
+            row(ui, "Headset", s["output"].as_str().unwrap_or("").to_string());
+            row(ui, "Output period", format!("{:.2} ms", s["period_ms"].as_f64().unwrap_or(0.0)));
+            row(ui, "Windows volumes", s["volumes"].as_str().unwrap_or("").to_string());
+        });
+        ui.add_space(14.0);
+        card(ui, "Channels", |ui| {
+            for c in s["channels"].as_array().cloned().unwrap_or_default() {
+                ui.horizontal(|ui| {
+                    ui.add_sized([150.0, 22.0], egui::Label::new(c["name"].as_str().unwrap_or("")));
+                    let st = c["starves"].as_u64().unwrap_or(0);
+                    ui.label(RichText::new(if st == 0 { "no dropouts".to_string() } else { format!("{st} dropouts since start") }).color(if st == 0 { t.good } else { t.warn }));
+                });
+            }
+            ui.add_space(6.0);
+            if ui.button("Open the engine log").clicked() {
+                let _ = std::process::Command::new("explorer").arg(crate::config::home().join("simmixer_engine.log")).spawn();
+            }
+        });
     }
 }
 
@@ -537,24 +853,13 @@ pub fn run() {
             return;
         }
     }
-    let icon = image_from_ico();
     let mut vp = egui::ViewportBuilder::default()
         .with_title("SimMixer settings")
-        .with_inner_size([820.0, 760.0])
-        .with_min_inner_size([600.0, 460.0]);
-    if let Some(i) = icon {
+        .with_inner_size([900.0, 800.0])
+        .with_min_inner_size([620.0, 520.0]);
+    if let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/mark256.png")) {
         vp = vp.with_icon(i);
     }
     let opts = eframe::NativeOptions { viewport: vp, ..Default::default() };
-    let _ = eframe::run_native(
-        "SimMixer settings",
-        opts,
-        Box::new(|cc| Ok(Box::new(SettingsApp::new(cc)))),
-    );
-}
-
-fn image_from_ico() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../assets/mark256.png");
-    let img = eframe::icon_data::from_png_bytes(bytes).ok()?;
-    Some(img)
+    let _ = eframe::run_native("SimMixer settings", opts, Box::new(|cc| Ok(Box::new(SettingsApp::new(cc)))));
 }

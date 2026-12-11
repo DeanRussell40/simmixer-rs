@@ -221,6 +221,20 @@ fn main() {
         log_path: log.clone(),
     });
     {
+        // live state for the settings window, four times a second
+        let st = StatusSources {
+            names: live.names.clone(),
+            levels: live.by_knob.clone(),
+            percents: percents.clone(),
+            rinfo: rinfo.clone(),
+            vstatus: vstatus.clone(),
+            cinfo: names.iter().cloned().zip(cinfo.iter().cloned()).collect(),
+            mic_levels: mic_levels.clone(),
+            rst: rst.clone(),
+        };
+        std::thread::Builder::new().name("status".into()).spawn(move || status_loop(st)).unwrap();
+    }
+    {
         let (s2, l2) = (stop.clone(), log.clone());
         std::thread::Builder::new()
             .name("json watch".into())
@@ -232,6 +246,87 @@ fn main() {
         .spawn(move || stats_loop(log, names, cinfo, stats, rst, rinfo, kstatus, percents, mic_info, mic_levels, vstatus))
         .unwrap();
     ui::run(ui_state);
+}
+
+struct StatusSources {
+    names: Arc<Mutex<HashMap<u32, String>>>,
+    levels: HashMap<u32, Arc<ChanStats>>,
+    percents: Arc<Mutex<HashMap<u32, i32>>>,
+    rinfo: Arc<Mutex<RenderInfo>>,
+    vstatus: Arc<Mutex<String>>,
+    cinfo: Vec<(String, Arc<Mutex<CaptureInfo>>)>,
+    mic_levels: Arc<Mutex<(f32, f32)>>,
+    rst: Arc<RenderStats>,
+}
+
+/// %USERPROFILE%\simmixer_engine_status.json for the settings window: knob
+/// percents, live levels (peak-hold with decay), output mode, and the first
+/// problem worth showing (or "Everything's working").
+fn status_loop(s: StatusSources) {
+    let path = config::home().join("simmixer_engine_status.json");
+    let tmp = path.with_extension("json.tmp");
+    let mut hold: HashMap<u32, f32> = HashMap::new();
+    let mut last_starves: HashMap<u32, u64> = HashMap::new();
+    let mut recent_starve_until = std::time::Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let names = s.names.lock().unwrap().clone();
+        let pc = s.percents.lock().unwrap().clone();
+        let mut chans = Vec::new();
+        let mut keys: Vec<_> = names.keys().copied().collect();
+        keys.sort();
+        for k in keys {
+            let (lvl, starves) = match s.levels.get(&k) {
+                Some(st) => (f32::from_bits(st.level_bits.swap(0, Relaxed)), st.starves.load(Relaxed)),
+                None => (0.0, 0),
+            };
+            let h = hold.entry(k).or_insert(0.0);
+            *h = lvl.max(*h * 0.7);
+            if starves > *last_starves.get(&k).unwrap_or(&starves) {
+                recent_starve_until = std::time::Instant::now() + Duration::from_secs(10);
+            }
+            last_starves.insert(k, starves);
+            chans.push(serde_json::json!({
+                "knob": k, "name": names[&k], "percent": pc.get(&k),
+                "level_db": if *h > 1e-5 { (20.0 * h.log10()).max(-60.0) } else { -60.0 },
+                "starves": starves,
+            }));
+        }
+        let mode = s.rinfo.lock().unwrap().mode.clone();
+        let vol = s.vstatus.lock().unwrap().clone();
+        let mut problem: Option<String> = None;
+        if mode.starts_with("error") || mode == "starting" {
+            problem = Some(format!("Headset: {mode}"));
+        }
+        for (n, i) in &s.cinfo {
+            let m = i.lock().unwrap().mode.clone();
+            if problem.is_none() && m.starts_with("error") {
+                problem = Some(format!("{n}: {m}"));
+            }
+        }
+        if problem.is_none() && vol.starts_with("WARNING") {
+            problem = Some(vol.trim_start_matches("WARNING ").to_string());
+        }
+        if problem.is_none() && std::time::Instant::now() < recent_starve_until {
+            problem = Some("A channel just ran short of audio (dropout)".into());
+        }
+        let (mi, mo) = *s.mic_levels.lock().unwrap();
+        let v = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "time": wasapi::qpc_secs(),
+            "ok": problem.is_none(),
+            "status": problem.unwrap_or_else(|| "Everything's working".into()),
+            "output": mode,
+            "period_ms": s.rst.period_us.load(Relaxed) as f64 / 1000.0,
+            "channels": chans,
+            "mic": {"in": mi, "out": mo},
+            "volumes": vol,
+        });
+        if std::fs::write(&tmp, v.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 /// When simmixer.json changes (and parses), restart the whole engine with the
