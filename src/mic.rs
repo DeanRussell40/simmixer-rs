@@ -99,11 +99,11 @@ fn ramp(x: &mut [f32], from: f64, to: f64) {
 }
 
 pub struct MicChain {
-    cfg: MicCfg,
+    cfg: Box<MicCfg>,
     hpf: Hpf,
     nr: Option<Box<DenoiseState<'static>>>,
     dry: [[f32; CHUNK]; 2], // RNNoise output trails its input by two frames
-    eq: Eq,
+    eq: Box<Eq>,
     eq_buf: Vec<[f32; 2]>,
     gate_gain: f64,
     gate_open: bool,
@@ -119,11 +119,11 @@ impl MicChain {
         let nr = if cfg.nr_mode == "neural" { Some(DenoiseState::new()) } else { None };
         let gains = if cfg.eq_on { cfg.eq_gains } else { [0.0; 10] };
         MicChain {
-            cfg: cfg.clone(),
+            cfg: Box::new(cfg.clone()),
             hpf: Hpf::new(80.0),
             nr,
             dry: [[0.0; CHUNK]; 2],
-            eq: Eq::new(&gains, cfg.eq_headroom),
+            eq: Box::new(Eq::new(&gains, cfg.eq_headroom)),
             eq_buf: vec![[0.0; 2]; CHUNK],
             gate_gain: 1.0,
             gate_open: true,
@@ -133,6 +133,14 @@ impl MicChain {
             level_in: 0.0,
             level_out: 0.0,
         }
+    }
+
+    /// Take new settings (built off the audio thread); returns the old ones
+    /// so they can be freed elsewhere.
+    pub fn swap(&mut self, cfg: Box<MicCfg>, eq: Box<Eq>) -> (Box<MicCfg>, Box<Eq>) {
+        let old_cfg = std::mem::replace(&mut self.cfg, cfg);
+        let old_eq = std::mem::replace(&mut self.eq, eq);
+        (old_cfg, old_eq)
     }
 
     /// One 480-sample chunk, in place.

@@ -23,7 +23,7 @@ pub fn gain_for(pct: i32, boost: f64) -> f32 {
 pub fn knob_thread(
     port: String,
     by_knob: HashMap<u32, Arc<ChanStats>>,
-    boost: f64,
+    boost: Arc<std::sync::atomic::AtomicU64>,
     status: Arc<Mutex<String>>,
     percents: Arc<Mutex<HashMap<u32, i32>>>,
     last_change: Arc<Mutex<Option<(u32, Instant)>>>,
@@ -75,7 +75,8 @@ pub fn knob_thread(
             let Some(st) = by_knob.get(&knob) else { continue };
             let now = Instant::now();
             let set = |v: i32| {
-                st.gain_bits.store(gain_for(v, boost).to_bits(), Relaxed);
+                let b = f64::from_bits(boost.load(Relaxed));
+                st.gain_bits.store(gain_for(v, b).to_bits(), Relaxed);
                 percents.lock().unwrap().insert(knob, v);
             };
             let Some(&prev) = applied.get(&knob) else {

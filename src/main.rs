@@ -9,6 +9,7 @@ mod config;
 mod dsp;
 mod engine;
 mod knobs;
+mod live;
 mod mic;
 mod ui;
 mod volumes;
@@ -62,6 +63,7 @@ fn main() {
     let mut stats = Vec::new();
     let mut cinfo = Vec::new();
     let mut by_knob = HashMap::new();
+    let mut eq_mail = HashMap::new();
     for c in cfg.channels.iter().filter(|c| !c.direct && !c.source.is_empty()) {
         let st = Arc::new(ChanStats::new(knobs::gain_for(50, cfg.boost)));
         let (prod, cons) = rtrb::RingBuffer::<[f32; 2]>::new(dsp::HIST);
@@ -73,7 +75,13 @@ fn main() {
                 .spawn(move || wasapi::capture_thread(src, prod, st2, info2, stop2))
                 .unwrap();
         }
-        dsps.push(ChannelDsp::new(st.clone(), cons, dsp::Eq::new(&c.eq_gains, c.eq_headroom), MAX_BLOCK));
+        let (eq_tx, eq_rx) = rtrb::RingBuffer::<Box<dsp::Eq>>::new(4);
+        let (ret_tx, ret_rx) = rtrb::RingBuffer::<Box<dsp::Eq>>::new(8);
+        eq_mail.insert(c.knob, (eq_tx, ret_rx));
+        dsps.push(
+            ChannelDsp::new(st.clone(), cons, dsp::Eq::new(&c.eq_gains, c.eq_headroom), MAX_BLOCK)
+                .with_eq_mail(engine::EqMail { incoming: eq_rx, retired: ret_tx }),
+        );
         names.push(c.name.clone());
         by_knob.insert(c.knob, st.clone());
         stats.push(st);
@@ -84,7 +92,12 @@ fn main() {
     // mic clean-up: G733 mic -> chain -> CABLE-D Input
     let mic_info = Arc::new(Mutex::new(RenderInfo { mode: "off".into() }));
     let mic_levels = Arc::new(Mutex::new((0.0f32, 0.0f32)));
+    let mut mic_mail = None;
     if cfg.mic.on && !cfg.mic.source.is_empty() {
+        let (mtx, mut mrx) = rtrb::RingBuffer::<live::MicUpdate>::new(4);
+        let (mut rtx, rrx) = rtrb::RingBuffer::<live::MicUpdate>::new(8);
+        mic_mail = Some((mtx, rrx));
+        let mut mic_retiring: Option<live::MicUpdate> = None;
         let st = Arc::new(ChanStats::new(1.0));
         let (prod, cons) = rtrb::RingBuffer::<[f32; 2]>::new(dsp::HIST);
         let info = Arc::new(Mutex::new(CaptureInfo { mode: "starting".into(), period_ms: 0.0 }));
@@ -101,6 +114,18 @@ fn main() {
         let mut tmp = vec![[0.0f32; 2]; mic::CHUNK];
         let levels = mic_levels.clone();
         let fill = Box::new(move |out: &mut [[f32; 2]]| {
+            // new mic settings from the settings window; old ones go back
+            if let Some(old) = mic_retiring.take() {
+                if let Err(rtrb::PushError::Full(o)) = rtx.push(old) {
+                    mic_retiring = Some(o);
+                }
+            }
+            if mic_retiring.is_none() {
+                if let Ok(u) = mrx.pop() {
+                    let (c, e) = chain.swap(u.cfg, u.eq);
+                    mic_retiring = Some(live::MicUpdate { cfg: c, eq: e });
+                }
+            }
             while fifo.len() < out.len() {
                 for fr in tmp.iter_mut() {
                     *fr = [0.0; 2];
@@ -153,8 +178,18 @@ fn main() {
     let kstatus = Arc::new(Mutex::new(String::from("no knob port in json")));
     let percents = Arc::new(Mutex::new(HashMap::new()));
     let last_change = Arc::new(Mutex::new(None));
+    let boost = Arc::new(std::sync::atomic::AtomicU64::new(cfg.boost.to_bits()));
+    let live = live::Live {
+        eq: eq_mail,
+        mic: mic_mail,
+        boost: boost.clone(),
+        by_knob: by_knob.clone(),
+        percents: percents.clone(),
+        names: Arc::new(Mutex::new(cfg.channels.iter().filter(|c| !c.direct).map(|c| (c.knob, c.name.clone())).collect())),
+        popups: Arc::new(AtomicBool::new(cfg.popups)),
+    };
     if let Some(port) = cfg.knob_port.clone() {
-        let (ks, pc, lc, boost) = (kstatus.clone(), percents.clone(), last_change.clone(), cfg.boost);
+        let (ks, pc, lc, boost) = (kstatus.clone(), percents.clone(), last_change.clone(), boost.clone());
         std::thread::Builder::new()
             .name("knobs".into())
             .spawn(move || knobs::knob_thread(port, by_knob, boost, ks, pc, lc))
@@ -173,10 +208,10 @@ fn main() {
     }
 
     let ui_state = Arc::new(ui::UiState {
-        names: cfg.channels.iter().filter(|c| !c.direct).map(|c| (c.knob, c.name.clone())).collect(),
+        names: live.names.clone(),
         percents: percents.clone(),
         last_change,
-        popups: cfg.popups,
+        popups: live.popups.clone(),
         status: vstatus.clone(),
         log_path: log.clone(),
     });
@@ -184,7 +219,7 @@ fn main() {
         let (s2, l2) = (stop.clone(), log.clone());
         std::thread::Builder::new()
             .name("json watch".into())
-            .spawn(move || watch_config(s2, l2))
+            .spawn(move || watch_config(s2, l2, cfg, live))
             .unwrap();
     }
     std::thread::Builder::new()
@@ -198,23 +233,37 @@ fn main() {
 /// new settings: stop the audio threads, start a fresh copy of ourselves,
 /// then let the UI remove the tray icon and exit. Audio gap ~0.5 s, like
 /// pressing Apply in the Python app.
-fn watch_config(stop: Arc<AtomicBool>, log: std::path::PathBuf) {
+fn watch_config(stop: Arc<AtomicBool>, log: std::path::PathBuf, mut current: config::Config, mut live: live::Live) {
     let path = config::home().join("simmixer.json");
     let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let start = mtime(&path);
+    let mut seen = mtime(&path);
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(150));
         let now = mtime(&path);
-        if now == start || now.is_none() {
+        if now == seen || now.is_none() {
             continue;
         }
-        // let a burst of saves settle, and never restart on a half-written file
-        std::thread::sleep(Duration::from_millis(800));
-        if let Err(e) = config::load() {
-            log_line(&log, &format!("config    simmixer.json changed but can't be read ({e}); keeping current settings"));
-            continue;
+        seen = now;
+        // never act on a half-written file
+        std::thread::sleep(Duration::from_millis(60));
+        let new = match config::load() {
+            Ok(c) => c,
+            Err(e) => {
+                log_line(&log, &format!("config    simmixer.json changed but can't be read ({e}); keeping current settings"));
+                continue;
+            }
+        };
+        match live.apply(&current, &new) {
+            live::Outcome::Applied(what) => {
+                if !what.is_empty() {
+                    log_line(&log, &format!("config    applied live: {}", what.join(", ")));
+                }
+                current = new;
+                continue;
+            }
+            live::Outcome::NeedsRestart => {}
         }
-        log_line(&log, "config    simmixer.json changed - restarting with the new settings");
+        log_line(&log, "config    devices changed in simmixer.json - restarting with the new settings");
         stop.store(true, Relaxed);
         std::thread::sleep(Duration::from_millis(400));
         let args: Vec<String> = std::env::args().skip(1).collect();

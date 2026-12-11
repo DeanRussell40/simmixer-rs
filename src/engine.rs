@@ -49,11 +49,26 @@ const MARGIN_MAX_MS: f64 = 40.0;
 const PPM_STEADY: f64 = 500.0;
 const PPM_FAST: f64 = 10000.0; // 1 %, only while more than 10 ms too full
 
+/// Mailboxes for changing a channel's EQ while it plays. New EQs arrive from
+/// the settings window; replaced ones go back to be freed off the audio
+/// thread.
+pub struct EqMail {
+    pub incoming: Consumer<Box<Eq>>,
+    pub retired: rtrb::Producer<Box<Eq>>,
+}
+
+const XFADE: usize = 960; // 20 ms crossfade between old and new EQ
+
 pub struct ChannelDsp {
     pub stats: Arc<ChanStats>,
     cons: Consumer<[f32; 2]>,
     rs: Resampler,
-    eq: Eq,
+    eq: Box<Eq>,
+    eq_mail: Option<EqMail>,
+    eq_next: Option<Box<Eq>>,
+    eq_retiring: Option<Box<Eq>>,
+    xfade: usize,
+    scratch2: Vec<[f32; 2]>,
     gain: GainSmoother,
     state: State,
     margin: f64, // frames
@@ -73,7 +88,12 @@ impl ChannelDsp {
             stats,
             cons,
             rs: Resampler::new(),
-            eq,
+            eq: Box::new(eq),
+            eq_mail: None,
+            eq_next: None,
+            eq_retiring: None,
+            xfade: 0,
+            scratch2: vec![[0.0; 2]; max_block],
             gain: GainSmoother::new(g),
             state: State::Priming,
             margin: MARGIN_START_MS * RATE / 1000.0,
@@ -84,6 +104,49 @@ impl ChannelDsp {
             fade_in: 0,
             scratch: vec![[0.0; 2]; max_block],
             xfer: vec![[0.0; 2]; HIST],
+        }
+    }
+
+    pub fn with_eq_mail(mut self, m: EqMail) -> ChannelDsp {
+        self.eq_mail = Some(m);
+        self
+    }
+
+    /// EQ the block, crossfading to a newly arrived EQ if there is one.
+    fn run_eq(&mut self, out: &mut [[f32; 2]]) {
+        // hand back an EQ we finished with earlier, if the return box was full
+        if let (Some(old), Some(m)) = (self.eq_retiring.take(), self.eq_mail.as_mut()) {
+            if let Err(rtrb::PushError::Full(o)) = m.retired.push(old) {
+                self.eq_retiring = Some(o);
+            }
+        }
+        if self.eq_next.is_none() && self.eq_retiring.is_none() {
+            if let Some(m) = self.eq_mail.as_mut() {
+                if let Ok(e) = m.incoming.pop() {
+                    self.eq_next = Some(e);
+                    self.xfade = 0;
+                }
+            }
+        }
+        let Some(next) = self.eq_next.as_mut() else {
+            self.eq.process(out);
+            return;
+        };
+        let n = out.len();
+        let b = &mut self.scratch2[..n];
+        b.copy_from_slice(out);
+        self.eq.process(out);
+        next.process(b);
+        for (k, (o, nb)) in out.iter_mut().zip(b.iter()).enumerate() {
+            let w = ((self.xfade + k) as f32 / XFADE as f32).min(1.0);
+            o[0] += (nb[0] - o[0]) * w;
+            o[1] += (nb[1] - o[1]) * w;
+        }
+        self.xfade += n;
+        if self.xfade >= XFADE {
+            let new = self.eq_next.take().unwrap();
+            let old = std::mem::replace(&mut self.eq, new);
+            self.eq_retiring = Some(old);
         }
     }
 
@@ -166,7 +229,7 @@ impl ChannelDsp {
             self.control(n);
         }
 
-        self.eq.process(out);
+        self.run_eq(out);
         let mut pk = 0.0f32;
         for fr in out.iter() {
             pk = pk.max(fr[0].abs()).max(fr[1].abs());

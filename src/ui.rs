@@ -13,10 +13,10 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub struct UiState {
-    pub names: HashMap<u32, String>,
+    pub names: Arc<Mutex<HashMap<u32, String>>>,
     pub percents: Arc<Mutex<HashMap<u32, i32>>>,
     pub last_change: Arc<Mutex<Option<(u32, Instant)>>>,
-    pub popups: bool,
+    pub popups: Arc<std::sync::atomic::AtomicBool>,
     pub status: Arc<Mutex<String>>,
     pub log_path: std::path::PathBuf,
 }
@@ -75,13 +75,14 @@ fn load_icon(size: i32) -> HICON {
 
 fn tray_tip(st: &UiState) -> String {
     let pc = st.percents.lock().unwrap();
-    let mut keys: Vec<_> = st.names.keys().copied().collect();
+    let names = st.names.lock().unwrap();
+    let mut keys: Vec<_> = names.keys().copied().collect();
     keys.sort();
     let parts: Vec<String> = keys
         .iter()
         .map(|k| match pc.get(k) {
-            Some(p) => format!("{} {}%", st.names[k], p),
-            None => format!("{} -", st.names[k]),
+            Some(p) => format!("{} {}%", names[k], p),
+            None => format!("{} -", names[k]),
         })
         .collect();
     let mut s = format!("SimMixer engine\n{}", parts.join(", "));
@@ -105,7 +106,7 @@ unsafe fn paint_popup(hwnd: HWND) {
     let _ = DeleteObject(bg);
     if let Some((knob, pct, _)) = SHOWN {
         let st = STATE.get().unwrap();
-        let name = st.names.get(&knob).cloned().unwrap_or(format!("Knob {knob}"));
+        let name = st.names.lock().unwrap().get(&knob).cloned().unwrap_or(format!("Knob {knob}"));
         SetBkMode(hdc, TRANSPARENT);
         let f1 = CreateFontW(20, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
         let old = SelectObject(hdc, f1);
@@ -255,7 +256,7 @@ pub fn run(state: Arc<UiState>) {
                 let change = *state.last_change.lock().unwrap();
                 if let Some((knob, t)) = change {
                     let age = t.elapsed().as_secs_f32();
-                    if state.popups && age < 1.5 {
+                    if state.popups.load(std::sync::atomic::Ordering::Relaxed) && age < 1.5 {
                         let pct = *state.percents.lock().unwrap().get(&knob).unwrap_or(&0);
                         let prev = SHOWN;
                         if prev.map(|p| (p.0, p.1)) != Some((knob, pct)) {
