@@ -115,7 +115,9 @@ mod tests {
         assert_eq!(a.1, b.1);
         let m = name_key("Microphone (2- Logitech G733 Gaming Headset)");
         assert_eq!(m.1, Some("mic"));
-        assert_eq!(name_key("CABLE-B Output (VB-Audio Cable B)").0, vec!["cable-b"]);
+        // cables keep their names (VB-Audio's driver doesn't change), so they
+        // have no model words and never use the fallback
+        assert!(name_key("CABLE-B Output (VB-Audio Cable B)").0.is_empty());
     }
 }
 
