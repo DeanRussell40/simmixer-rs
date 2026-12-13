@@ -847,7 +847,11 @@ impl SettingsApp {
                 ui.horizontal(|ui| {
                     ui.add_sized([150.0, 22.0], egui::Label::new(c["name"].as_str().unwrap_or("")));
                     let st = c["starves"].as_u64().unwrap_or(0);
+                    let silent = c["silent_starves"].as_u64().unwrap_or(0);
                     ui.label(RichText::new(if st == 0 { "no dropouts".to_string() } else { format!("{st} dropouts since start") }).color(if st == 0 { t.good } else { t.warn }));
+                    if silent > 0 {
+                        ui.label(RichText::new(format!("(+{silent} while silent, not audible)")).size(14.0).color(t.soft));
+                    }
                 });
             }
             ui.add_space(6.0);

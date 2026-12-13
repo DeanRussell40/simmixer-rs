@@ -15,6 +15,8 @@ pub struct ChanStats {
     pub late_20ms: AtomicU64,
     pub overflow: AtomicU64,
     pub starves: AtomicU64,
+    /// gaps while the channel was silent (inaudible, not adapted to)
+    pub silent_starves: AtomicU64,
     pub ratio_ppm: AtomicI64,
     pub fill_sum: AtomicU64, // frames, summed per render block
     pub fill_n: AtomicU64,
@@ -81,6 +83,7 @@ pub struct ChannelDsp {
     integ: f64,
     clean_frames: u64,
     fade_in: usize,
+    recent_peak: f32,
     scratch: Vec<[f32; 2]>,
     xfer: Vec<[f32; 2]>,
 }
@@ -106,6 +109,7 @@ impl ChannelDsp {
             integ: 0.0,
             clean_frames: 0,
             fade_in: 0,
+            recent_peak: 0.0,
             scratch: vec![[0.0; 2]; max_block],
             xfer: vec![[0.0; 2]; HIST],
         }
@@ -213,9 +217,16 @@ impl ChannelDsp {
             self.rs.clear();
             self.state = State::Priming;
             self.integ = 0.0;
-            self.clean_frames = 0;
-            self.margin = (self.margin + 2.0 * RATE / 1000.0).min(MARGIN_MAX_MS * RATE / 1000.0);
-            st.starves.fetch_add(1, Relaxed);
+            // A gap on a channel that was silent can't be heard (CABLE-C
+            // delivers late now and then while idle). Count it separately
+            // and don't make the channel slower because of it.
+            if self.recent_peak > 0.0015 {
+                self.clean_frames = 0;
+                self.margin = (self.margin + 2.0 * RATE / 1000.0).min(MARGIN_MAX_MS * RATE / 1000.0);
+                st.starves.fetch_add(1, Relaxed);
+            } else {
+                st.silent_starves.fetch_add(1, Relaxed);
+            }
         } else {
             self.rs.run_into(&crate::TABLE, out);
             if self.fade_in > 0 {
@@ -238,6 +249,8 @@ impl ChannelDsp {
         for fr in out.iter() {
             pk = pk.max(fr[0].abs()).max(fr[1].abs());
         }
+        // ~0.5 s memory of whether this channel is carrying sound
+        self.recent_peak = pk.max(self.recent_peak * 0.99);
         let prev = f32::from_bits(st.peak_bits.load(Relaxed));
         if pk > prev {
             st.peak_bits.store(pk.to_bits(), Relaxed);

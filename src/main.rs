@@ -317,6 +317,7 @@ fn status_loop(s: StatusSources) {
                 "knob": k, "name": names[&k], "percent": pc.get(&k),
                 "level_db": if *h > 1e-5 { (20.0 * h.log10()).max(-60.0) } else { -60.0 },
                 "starves": starves,
+                "silent_starves": s.levels.get(&k).map(|st| st.silent_starves.load(Relaxed)).unwrap_or(0),
             }));
         }
         let mode = s.rinfo.lock().unwrap().mode.clone();
@@ -446,8 +447,8 @@ fn stats_loop(
             let worst = st.worst_gap_us.swap(0, Relaxed);
             let pk = f32::from_bits(st.peak_bits.swap(0, Relaxed));
             parts.push(format!(
-                "{}: {:.0} frames/s in, worst gap {:.1} ms, late>20ms {}, starves {}, overflow {}, ratio {:+} ppm, cushion avg {:.1} ms min {} ms, margin {:.1} ms, fast trims {}, peak {:.2}",
-                names[i], d[0] as f64 / dt, worst as f64 / 1000.0, d[4], d[2], d[3],
+                "{}: {:.0} frames/s in, worst gap {:.1} ms, late>20ms {}, starves {} (+{} silent), overflow {}, ratio {:+} ppm, cushion avg {:.1} ms min {} ms, margin {:.1} ms, fast trims {}, peak {:.2}",
+                names[i], d[0] as f64 / dt, worst as f64 / 1000.0, d[4], d[2], st.silent_starves.load(Relaxed), d[3],
                 st.ratio_ppm.load(Relaxed), fs / fnn / 48.0,
                 if fmin == u64::MAX { "-".to_string() } else { format!("{:.1}", fmin as f64 / 48.0) },
                 st.margin_frames.load(Relaxed) as f64 / 48.0, d[5], pk
