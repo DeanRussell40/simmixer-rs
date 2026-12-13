@@ -244,9 +244,17 @@ fn fonts(ctx: &egui::Context) {
     ctx.set_fonts(f);
 }
 
-/// Outfit / Atkinson Hyperlegible, compiled in when assets/fonts has them.
-fn bundled_font(_which: &str) -> Option<&'static [u8]> {
-    None
+/// The Jarvis fonts, compiled in (assets/fonts, OFL; licences alongside).
+/// Outfit is a variable font whose default instance is Thin; egui can't
+/// pick a weight yet, so it is used only for big numbers and the title,
+/// where thin is the look the spec asks for. Text is Atkinson Hyperlegible.
+fn bundled_font(which: &str) -> Option<&'static [u8]> {
+    match which {
+        "text" => Some(include_bytes!("../assets/fonts/AtkinsonHyperlegible-Regular.ttf")),
+        "bold" => Some(include_bytes!("../assets/fonts/AtkinsonHyperlegible-Bold.ttf")),
+        "light" => Some(include_bytes!("../assets/fonts/Outfit-Variable.ttf")),
+        _ => None,
+    }
 }
 
 fn light(s: impl Into<String>, size: f32) -> RichText {
@@ -398,7 +406,7 @@ fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !title.is_empty() {
-                ui.label(light(title, 24.0).color(th().ink));
+                ui.label(RichText::new(title).size(22.0).color(th().ink));
                 ui.add_space(6.0);
             }
             add(ui)
@@ -486,7 +494,7 @@ fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64
             ui.vertical(|ui| {
                 ui.set_width(48.0);
                 let r = ui.add(egui::Slider::new(g, -12.0..=12.0).vertical().step_by(0.5).show_value(false));
-                ui.label(light(format!("{:+.0}", g), 20.0).color(t.ink));
+                ui.label(RichText::new(format!("{:+.0}", g)).size(15.0).color(t.ink));
                 ui.label(RichText::new(EQ_FREQS[i]).size(12.0).color(t.soft));
                 if r.changed() {
                     changed = true;
@@ -592,7 +600,7 @@ impl SettingsApp {
                     {
                         card(ui, "", |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(light(name, 24.0).color(t.ink));
+                                ui.label(RichText::new(name).size(22.0).color(t.ink));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format!("Knob {knob}")).size(14.0).color(t.soft));
                                 });
