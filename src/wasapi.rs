@@ -43,12 +43,36 @@ pub fn mmcss() -> Option<HANDLE> {
     }
 }
 
+/// The words that identify a device independent of its driver: the model
+/// ("g733", "g560", "cable-b"...) plus the endpoint type, with Windows'
+/// "2- " instance numbers and vendor wording dropped. Logitech's driver
+/// (installed with G HUB) and Windows' generic USB driver name the same
+/// device slightly differently, so an exact name can stop matching.
+fn name_key(name: &str) -> (Vec<String>, Option<&'static str>) {
+    let l = name.to_lowercase();
+    let kind = ["speakers", "headphones", "headset earphone", "microphone", "headset microphone", "line", "cable"]
+        .into_iter()
+        .find(|k| l.contains(k))
+        .map(|k| match k {
+            "headset earphone" | "headphones" | "speakers" => "out",
+            "headset microphone" | "microphone" => "mic",
+            _ => "other",
+        });
+    let models = l
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|w| w.len() >= 3 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_alphabetic()))
+        .map(|w| w.to_string())
+        .collect();
+    (models, kind)
+}
+
 pub fn find_device(name: &str, render: bool) -> windows::core::Result<(IMMDevice, String)> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let flow = if render { eRender } else { eCapture };
         let coll = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
         let want = name.trim().to_lowercase();
+        let mut all = Vec::new();
         for i in 0..coll.GetCount()? {
             let d = coll.Item(i)?;
             let st = d.OpenPropertyStore(STGM_READ)?;
@@ -57,8 +81,41 @@ pub fn find_device(name: &str, render: bool) -> windows::core::Result<(IMMDevice
             if fname.to_lowercase().starts_with(&want) {
                 return Ok((d, fname));
             }
+            all.push((d, fname));
+        }
+        // no exact match: same model words (and same kind when known), but
+        // only if exactly one device qualifies, so we never guess between two
+        let (models, kind) = name_key(name);
+        if !models.is_empty() {
+            let hits: Vec<_> = all
+                .into_iter()
+                .filter(|(_, f)| {
+                    let (m, k) = name_key(f);
+                    models.iter().all(|w| m.contains(w)) && (kind.is_none() || k.is_none() || k == kind)
+                })
+                .collect();
+            if hits.len() == 1 {
+                return Ok(hits.into_iter().next().unwrap());
+            }
         }
         Err(windows::core::Error::new(windows::core::HRESULT(0x80070490u32 as i32), format!("no endpoint '{name}'")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::name_key;
+
+    #[test]
+    fn keys_ignore_driver_wording() {
+        let a = name_key("Speakers (2- Logitech G733 Gaming Headset)");
+        let b = name_key("Headphones (G733 Gaming Headset)");
+        assert_eq!(a.0, vec!["g733"]);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        let m = name_key("Microphone (2- Logitech G733 Gaming Headset)");
+        assert_eq!(m.1, Some("mic"));
+        assert_eq!(name_key("CABLE-B Output (VB-Audio Cable B)").0, vec!["cable-b"]);
     }
 }
 
