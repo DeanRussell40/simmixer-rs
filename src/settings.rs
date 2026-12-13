@@ -277,8 +277,10 @@ fn style(ctx: &egui::Context) {
     v.extreme_bg_color = t.field;
     v.override_text_color = Some(t.ink);
     v.hyperlink_color = t.accent;
-    v.selection.bg_fill = t.pill;
-    v.selection.stroke = Stroke::new(1.0, t.pill_ink);
+    // selected items in lists keep the normal text colour, so the highlight
+    // has to be a light tint (a dark pill made the chosen item unreadable)
+    v.selection.bg_fill = t.accent.gamma_multiply(0.30);
+    v.selection.stroke = Stroke::new(1.0, t.ink);
     v.handle_shape = egui::style::HandleShape::Circle;
     let round = CornerRadius::same(18);
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
