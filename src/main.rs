@@ -305,8 +305,11 @@ fn status_loop(s: StatusSources) {
             };
             let h = hold.entry(k).or_insert(0.0);
             *h = lvl.max(*h * 0.7);
-            // the first seconds are buffers filling, not dropouts worth showing
-            if started.elapsed() > Duration::from_secs(15) && starves > *last_starves.get(&k).unwrap_or(&starves) {
+            // the first seconds are buffers filling, not dropouts worth showing;
+            // and a gap on a silent channel (idle chat cable) is inaudible, so
+            // only warn if the channel had sound (as simmixer.pyw's SILENT_AFTER)
+            let audible = *h > 0.003;
+            if started.elapsed() > Duration::from_secs(15) && audible && starves > *last_starves.get(&k).unwrap_or(&starves) {
                 recent_starve_until = std::time::Instant::now() + Duration::from_secs(10);
             }
             last_starves.insert(k, starves);
