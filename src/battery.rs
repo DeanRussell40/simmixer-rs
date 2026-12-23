@@ -2,8 +2,8 @@
 //! (HID++ 2.0 on the receiver's vendor interface), so no G HUB is needed.
 //!
 //! Kept away from the audio: its own background-priority thread, no lock
-//! shared with an audio thread, one tiny question every few minutes, and the
-//! receiver is closed again in between. `"battery": false` in simmixer.json
+//! shared with an audio thread, one tiny question a minute (more often only on
+//! the charging cable), and the receiver is closed again in between. `"battery": false` in simmixer.json
 //! turns it off.
 //!
 //! The headset only knows its battery's voltage, so the percentage is an
@@ -42,9 +42,13 @@ impl Battery {
 /// None until the first answer, and while there is nothing to show.
 pub type Shared = Arc<Mutex<Option<Battery>>>;
 
-/// Between questions while the headset is on, and while it isn't.
-const EVERY: Duration = Duration::from_secs(300);
-const EVERY_OFF: Duration = Duration::from_secs(60);
+/// Between questions. This is also how long the window can go on showing the
+/// old state, so it is short on the cable: pulling it out should bring the
+/// percentage back at once.
+const EVERY: Duration = Duration::from_secs(60);
+const EVERY_ON_CABLE: Duration = Duration::from_secs(10);
+/// An unchanged battery goes in the log this often.
+const LOG_EVERY: Duration = Duration::from_secs(300);
 /// Let the audio streams open in peace first.
 const FIRST: Duration = Duration::from_secs(20);
 const ANSWER_WITHIN: Duration = Duration::from_millis(1500);
@@ -114,8 +118,25 @@ fn percent(mv: u16) -> u8 {
     ((p / 5.0).round() * 5.0) as u8
 }
 
-/// Voltage (big endian) and a status byte: bit 1 is set on the cable.
-fn decode(d: [u8; 3]) -> (u16, Battery) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Reading {
+    mv: u16,
+    /// as sent, for the log
+    status: u8,
+    battery: Battery,
+}
+
+impl Reading {
+    const OFF: Reading = Reading { mv: 0, status: 0, battery: Battery::HeadsetOff };
+}
+
+fn next_question(now: Option<Battery>) -> Duration {
+    if now == Some(Battery::Charging) { EVERY_ON_CABLE } else { EVERY }
+}
+
+/// Voltage (big endian) and a status byte. Seen on the G733: 0x01 off the
+/// cable. Bit 1 is set on the cable.
+fn decode(d: [u8; 3]) -> Reading {
     let mv = u16::from_be_bytes([d[0], d[1]]);
     let b = if d[2] & 0x02 != 0 {
         Battery::Charging
@@ -124,7 +145,7 @@ fn decode(d: [u8; 3]) -> (u16, Battery) {
     } else {
         Battery::Level(percent(mv))
     };
-    (mv, b)
+    Reading { mv, status: d[2], battery: b }
 }
 
 // ---- the receiver ----------------------------------------------------------
@@ -232,7 +253,7 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn read(&mut self) -> Result<(u16, Battery), String> {
+    fn read(&mut self) -> Result<Reading, String> {
         let r = self.try_read();
         if r.is_err() {
             *self = Receiver::default();
@@ -240,7 +261,7 @@ impl Receiver {
         r
     }
 
-    fn try_read(&mut self) -> Result<(u16, Battery), String> {
+    fn try_read(&mut self) -> Result<Reading, String> {
         if self.path.is_none() {
             self.path = receiver_paths().into_iter().find(|p| takes_questions(p));
         }
@@ -249,7 +270,7 @@ impl Receiver {
         let feature = match self.feature {
             Some(f) => f,
             None => match ask(*h, ROOT, &FEATURE_BATTERY_VOLTAGE.to_be_bytes())? {
-                Reply::Refused(_) => return Ok((0, Battery::HeadsetOff)),
+                Reply::Refused(_) => return Ok(Reading::OFF),
                 Reply::Data([0, ..]) => return Err("this headset doesn't report its battery".into()),
                 Reply::Data([f, ..]) => *self.feature.insert(f),
             },
@@ -257,7 +278,7 @@ impl Receiver {
         match ask(*h, feature, &[])? {
             Reply::Refused(_) => {
                 self.feature = None;
-                Ok((0, Battery::HeadsetOff))
+                Ok(Reading::OFF)
             }
             Reply::Data(d) => Ok(decode(d)),
         }
@@ -281,6 +302,7 @@ pub fn battery_thread(in_use: bool, on: Arc<AtomicBool>, shown: Shared, stop: Ar
     let mut due = Instant::now() + FIRST;
     let mut misses = 0;
     let mut last_error = String::new();
+    let mut logged: Option<(Reading, Instant)> = None;
     while !stop.load(Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
         if !on.load(Relaxed) {
@@ -294,13 +316,17 @@ pub fn battery_thread(in_use: bool, on: Arc<AtomicBool>, shown: Shared, stop: Ar
         let t = Instant::now();
         let before = *shown.lock().unwrap();
         let now = match receiver.read() {
-            Ok((mv, b)) => {
+            Ok(r) => {
                 misses = 0;
                 last_error.clear();
-                if b != Battery::HeadsetOff || before != Some(b) {
-                    log(&format!("battery   {b:?}, {mv} mV, asked in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0));
+                let news = logged.is_none_or(|(l, at)| {
+                    (l.battery, l.status) != (r.battery, r.status) || (r != Reading::OFF && at.elapsed() >= LOG_EVERY)
+                });
+                if news {
+                    log(&format!("battery   {:?}, {} mV, status 0x{:02x}, asked in {:.0} ms", r.battery, r.mv, r.status, t.elapsed().as_secs_f64() * 1000.0));
+                    logged = Some((r, t));
                 }
-                Some(b)
+                Some(r.battery)
             }
             Err(e) => {
                 misses += 1;
@@ -313,8 +339,7 @@ pub fn battery_thread(in_use: bool, on: Arc<AtomicBool>, shown: Shared, stop: Ar
             }
         };
         *shown.lock().unwrap() = now;
-        let answered = matches!(now, Some(Battery::Level(_) | Battery::Charging)) && misses == 0;
-        due = Instant::now() + test_every.unwrap_or(if answered { EVERY } else { EVERY_OFF });
+        due = Instant::now() + test_every.unwrap_or(next_question(now));
     }
 }
 
@@ -347,10 +372,20 @@ mod tests {
 
     #[test]
     fn reads_level_cable_and_off() {
-        assert_eq!(decode([0x0e, 0xec, 0x01]), (3820, Battery::Level(50)));
-        assert_eq!(decode([0x10, 0x04, 0x03]).1, Battery::Charging);
-        assert_eq!(decode([0x10, 0x68, 0x07]).1, Battery::Charging);
-        assert_eq!(decode([0, 0, 0]).1, Battery::HeadsetOff);
+        assert_eq!(decode([0x0e, 0xec, 0x01]), Reading { mv: 3820, status: 1, battery: Battery::Level(50) });
+        // Dean's headset, just off the charger
+        assert_eq!(decode([0x10, 0x3d, 0x01]).battery, Battery::Level(100));
+        assert_eq!(decode([0x10, 0x04, 0x03]).battery, Battery::Charging);
+        assert_eq!(decode([0x10, 0x68, 0x07]).battery, Battery::Charging);
+        assert_eq!(decode([0, 0, 0]).battery, Battery::HeadsetOff);
+    }
+
+    #[test]
+    fn unplugging_shows_within_seconds() {
+        assert!(next_question(Some(Battery::Charging)) <= Duration::from_secs(10));
+        for other in [None, Some(Battery::HeadsetOff), Some(Battery::Level(50))] {
+            assert_eq!(next_question(other), EVERY);
+        }
     }
 
     #[test]
