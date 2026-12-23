@@ -9,6 +9,7 @@ mod autostart;
 mod config;
 mod dsp;
 mod engine;
+mod glass;
 mod knobs;
 mod live;
 mod mic;

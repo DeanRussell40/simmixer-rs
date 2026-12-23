@@ -1,6 +1,6 @@
 [package]
 name = "simmixer-engine"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2021"
 description = "Native low-latency audio engine for SimMixer (reads simmixer.json)"
 
@@ -11,6 +11,7 @@ serialport = "4"
 regex = "1"
 nnnoiseless = { version = "0.3", default-features = false }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [build-dependencies]
 embed-resource = "3"
