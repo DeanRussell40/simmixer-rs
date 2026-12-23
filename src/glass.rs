@@ -87,6 +87,9 @@ fn paint_backdrop(w: usize, h: usize, picture: Option<&image::RgbImage>) -> Vec<
                 let (px, py) = ((x as i64 - left).clamp(0, p.width() as i64 - 1), y as i64 - top);
                 let end = p.height() as f32;
                 let fade = ((end - py as f32) / (end * 0.22)).clamp(0.0, 1.0);
+                // the scenery above the subject stays in the background
+                let down = ((py as f32 / end - 0.13) / 0.24).clamp(0.0, 1.0);
+                let fade = fade * (0.72 + 0.28 * down);
                 let q = p.get_pixel(px as u32, py.clamp(0, p.height() as i64 - 1) as u32).0;
                 std::array::from_fn(|i| 7.0 + (q[i] as f32 - 7.0) * fade * fade * (3.0 - 2.0 * fade))
             } else {

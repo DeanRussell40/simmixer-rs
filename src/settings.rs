@@ -57,6 +57,8 @@ const EQ_MIC: [(&str, [f64; 10]); 4] = [
     ("Warm and clear", [0.0, 0.0, 2.0, 3.0, 1.0, 1.0, 2.0, -1.0, -4.0, -7.0]),
     ("Broadcast", [0.0, 0.0, 3.0, 2.0, 0.0, 1.0, 2.0, 1.0, -2.0, -4.0]),
 ];
+/// Content width from which the panels move aside for the picture.
+const ROOMY: f32 = 940.0;
 const TABS: [&str; 5] = ["Mixer", "EQ", "Mic", "Devices", "Health"];
 
 struct Devices {
@@ -75,8 +77,9 @@ pub struct SettingsApp {
     status_fresh: bool,
     status_read: Instant,
     update: Arc<Mutex<Progress>>,
-    /// height of the one-row mixer, measured on the last frame
+    /// heights of the panels that sit at the bottom, from the last frame
     mixer_row: f32,
+    eq_row: f32,
 }
 
 fn json_path() -> std::path::PathBuf {
@@ -111,6 +114,7 @@ impl SettingsApp {
             status_read: Instant::now() - Duration::from_secs(10),
             update: Arc::new(Mutex::new(Progress::Idle)),
             mixer_row: 250.0,
+            eq_row: 300.0,
         };
         if let Ok(t) = std::env::var("SIMMIXER_SETTINGS_TAB") {
             app.tab = t.parse().unwrap_or(0).min(TABS.len() - 1);
@@ -379,6 +383,11 @@ fn meter(ui: &mut egui::Ui, level_db: f64) {
     }
 }
 
+/// Skip down so that something `height` tall ends at the bottom of the view.
+fn sink(ui: &mut egui::Ui, height: f32) {
+    ui.add_space((ui.clip_rect().bottom() - ui.cursor().top() - height).max(0.0));
+}
+
 /// A left-aligned caption of a fixed width, so the values beside it line up.
 fn caption(ui: &mut egui::Ui, width: f32, text: RichText) {
     ui.allocate_ui_with_layout(egui::vec2(width, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -418,8 +427,11 @@ fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64
             ui.vertical(|ui| {
                 ui.set_width(band);
                 let r = ui.add(egui::Slider::new(g, -12.0..=12.0).vertical().step_by(0.5).show_value(false));
-                ui.label(RichText::new(format!("{:+.0}", g)).size(15.0).color(t.ink));
-                ui.label(RichText::new(EQ_FREQS[i]).size(12.0).color(t.soft));
+                // centred under the slider, not on the column
+                for (text, size, c) in [(format!("{:+.0}", g), 15.0, t.ink), (EQ_FREQS[i].to_string(), 13.0, t.soft)] {
+                    let (row, _) = ui.allocate_exact_size(egui::vec2(band, size * 1.3), egui::Sense::hover());
+                    ui.painter().text(egui::pos2(r.rect.center().x, row.center().y), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), c);
+                }
                 if r.changed() {
                     changed = true;
                     eq["preset"] = json!("Custom");
@@ -480,12 +492,20 @@ impl eframe::App for SettingsApp {
                     });
                 });
                 ui.add_space(14.0);
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    0 => self.mixer_tab(ui),
-                    1 => self.eq_tab(ui),
-                    2 => self.mic_tab(ui),
-                    3 => self.devices_tab(ui),
-                    _ => self.health_tab(ui),
+                // the long tabs run down the right side of a wide window, so
+                // the picture stays in view on the left
+                let mut area = ui.available_rect_before_wrap();
+                if self.tab > 1 && area.width() > ROOMY {
+                    area.min.x = area.max.x - 600.0;
+                }
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                    egui::ScrollArea::vertical().id_salt(self.tab).show(ui, |ui| match self.tab {
+                        0 => self.mixer_tab(ui),
+                        1 => self.eq_tab(ui),
+                        2 => self.mic_tab(ui),
+                        3 => self.devices_tab(ui),
+                        _ => self.health_tab(ui),
+                    });
                 });
             });
         self.save_if_due();
@@ -522,12 +542,12 @@ impl SettingsApp {
         let chans = self.channels();
         // one row along the bottom when there is room, clear of the picture
         let cols = match ui.available_width() {
-            w if w > 940.0 => 4,
+            w if w > ROOMY => 4,
             w if w > 540.0 => 2,
             _ => 1,
         };
         if cols == 4 {
-            ui.add_space((ui.clip_rect().bottom() - ui.cursor().top() - self.mixer_row).max(0.0));
+            sink(ui, self.mixer_row);
         }
         let top = ui.cursor().top();
         for row in chans.chunks(cols) {
@@ -576,15 +596,24 @@ impl SettingsApp {
         let i = self.eq_chan;
         let mut changed = false;
         let heading = format!("{} EQ", names[i]);
+        let eq_row = self.eq_row;
         let ch = &mut self.profile()["channels"][i];
         if ch["eq"].is_null() {
             ch["eq"] = json!({"preset": "Flat", "gains": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "headroom": true});
         }
+        let roomy = ui.available_width() > ROOMY;
+        if roomy {
+            sink(ui, eq_row);
+        }
+        let top = ui.cursor().top();
         card(ui, &heading, |ui| {
             if eq_editor(ui, &format!("eq{i}"), &mut ch["eq"], &EQ_BUILTIN) {
                 changed = true;
             }
         });
+        if roomy {
+            self.eq_row = ui.cursor().top() - top + 6.0;
+        }
         if changed {
             self.touch();
         }

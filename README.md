@@ -17,3 +17,6 @@ benchmark scripts.
 
 GitHub Actions builds `simmixer-engine.exe` on every push; tagging `vX.Y.Z`
 publishes a release.
+
+The settings window shows `%USERPROFILE%\SimMixer\background.jpg` (or `.png`)
+behind its panels if there is one. The picture is not part of this repository.
