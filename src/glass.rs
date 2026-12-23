@@ -122,7 +122,7 @@ fn paint_grain() -> egui::ColorImage {
             n ^= n << 13;
             n ^= n >> 17;
             n ^= n << 5;
-            let a = ((n >> 8) as f32 / (u32::MAX >> 8) as f32 * 12.6).round() as u8;
+            let a = ((n >> 8) as f32 / (u32::MAX >> 8) as f32 * 11.9).round() as u8;
             Color32::from_rgba_premultiplied(a, a, a, 0)
         })
         .collect();
@@ -260,7 +260,7 @@ pub fn backdrop(ui: &egui::Ui) {
             None => load_picture().map(Arc::new),
         };
         let px = paint_backdrop(w, h, picture.as_deref());
-        let blur = (10.8 * ppp * cap / 4.0).max(1.0);
+        let blur = (10.2 * ppp * cap / 4.0).max(1.0);
         let (sp, sw, sh) = soften(&px, w, h, blur);
         let o = egui::TextureOptions::LINEAR;
         now = Some(Livery {
@@ -342,7 +342,7 @@ pub fn fade_edge(ui: &egui::Ui, view: Rect, bottom: bool) {
 }
 
 /// How much of the picture's light the frosting lets through, of 255.
-const HOLD: u8 = 84;
+const HOLD: u8 = 97;
 
 /// One sheet of frosted glass.
 pub fn sheet(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
@@ -385,9 +385,9 @@ pub fn sheet(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
     let mut light = egui::Mesh::default();
     let ring = contour(rect, radius, 0.0);
     for (p, _) in &ring {
-        light.colored_vertex(*p, glow(0.1125 - 0.045 * (p.y - rect.top()) / rect.height().max(1.0)));
+        light.colored_vertex(*p, glow(0.10625 - 0.0425 * (p.y - rect.top()) / rect.height().max(1.0)));
     }
-    light.colored_vertex(rect.center(), glow(0.090));
+    light.colored_vertex(rect.center(), glow(0.085));
     for i in 0..n {
         light.add_triangle(i, (i + 1) % n, n);
     }
@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn softening_keeps_flat_colour_flat() {
-        for radius in [1.0, 2.7, 3.0] {
+        for radius in [1.0, 2.55, 3.0] {
             let (px, ..) = soften(&[[90, 20, 40]; 64 * 64], 64, 64, radius);
             assert!(px.iter().all(|p| p.iter().zip([90, 20, 40]).all(|(a, b)| a.abs_diff(b) <= 1)));
         }
