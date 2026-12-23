@@ -101,6 +101,37 @@ fn main() {
     }
     let mixer = Mixer::new(dsps, MAX_BLOCK);
 
+    // keep each cable fed with silence: its playing end ("... Input") gets a
+    // quiet stream of zeros from us, mixed by Windows under iRacing's own
+    // sound, so the cable never stops and restarts between bursts of chat
+    if cfg.keep_fed {
+        let mut fed_info = Vec::new();
+        for c in cfg.channels.iter().filter(|c| !c.direct && c.source.to_uppercase().contains("CABLE")) {
+            let play_end = c.source.replace("Output", "Input");
+            let info = Arc::new(Mutex::new(RenderInfo { mode: "starting".into() }));
+            let fill = Box::new(|out: &mut [[f32; 2]]| {
+                for fr in out.iter_mut() {
+                    *fr = [0.0; 2];
+                }
+            });
+            let (dev, i2, s2) = (play_end.clone(), info.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name(format!("feed {}", c.name))
+                .spawn(move || wasapi::simple_render_thread(dev, fill, i2, s2))
+                .unwrap();
+            fed_info.push((c.name.clone(), play_end, info));
+        }
+        let l2 = log.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            for (n, dev, i) in &fed_info {
+                log_line(&l2, &format!("opened    silence feed {n} -> '{dev}': {}", i.lock().unwrap().mode));
+            }
+        });
+    } else {
+        log_line(&log, "feed      cables not fed (keep_cables_fed false)");
+    }
+
     // mic clean-up: G733 mic -> chain -> CABLE-D Input
     let mic_info = Arc::new(Mutex::new(RenderInfo { mode: "off".into() }));
     let mic_levels = Arc::new(Mutex::new((0.0f32, 0.0f32)));

@@ -48,6 +48,10 @@ pub struct Config {
     pub period_ms: Option<f64>,
     /// Allow exclusive output (engine_exclusive_out, default true).
     pub exclusive_out: bool,
+    /// Play silence into each VB-Cable a channel listens to, so the cable never
+    /// goes idle (keep_cables_fed, default true). Chat gaps on 23-24 Dec came
+    /// back after silences, when the cable restarts its delivery.
+    pub keep_fed: bool,
 }
 
 pub fn home() -> PathBuf {
@@ -117,5 +121,6 @@ pub fn load() -> Result<Config, String> {
         duck_on: prof["duck"]["on"].as_bool().unwrap_or(false),
         period_ms: v["engine_period_ms"].as_f64(),
         exclusive_out: v["engine_exclusive_out"].as_bool().unwrap_or(true),
+        keep_fed: v["keep_cables_fed"].as_bool().unwrap_or(true),
     })
 }
