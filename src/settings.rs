@@ -823,7 +823,7 @@ impl SettingsApp {
                 for i in 0..n {
                     let ch = &mut prof["channels"][i];
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{}", ch["knob"].as_u64().unwrap_or(0))).size(14.0).color(t.soft));
+                        caption(ui, 12.0, RichText::new(format!("{}", ch["knob"].as_u64().unwrap_or(0))).size(14.0).color(t.soft));
                         let mut name = ch["name"].as_str().unwrap_or("").to_string();
                         if ui.add(egui::TextEdit::singleline(&mut name).desired_width(170.0)).changed() {
                             ch["name"] = json!(name);

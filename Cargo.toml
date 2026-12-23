@@ -1,6 +1,6 @@
 [package]
 name = "simmixer-engine"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 description = "Native low-latency audio engine for SimMixer (reads simmixer.json)"
 
