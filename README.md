@@ -11,7 +11,7 @@ channels to the headset:
 - the same 10-band EQ, knob curve and gains as SimMixer, look-ahead limiter
 - knob board on the COM port from the json
 - battery level of a Logitech G733, read through its USB receiver once a
-  minute (every 10 s on the cable) on a background thread (`"battery": false` in the json turns it off)
+  minute (every 10 s on the cable) on a background thread (off unless the json has `"battery": true`)
 - stats every 30 s in `%USERPROFILE%\simmixer_engine.log`
 
 Run it with SimMixer closed. `--tap` enables the test hook used by the

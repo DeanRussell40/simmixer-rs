@@ -3,8 +3,9 @@
 //!
 //! Kept away from the audio: its own background-priority thread, no lock
 //! shared with an audio thread, one tiny question a minute (more often only on
-//! the charging cable), and the receiver is closed again in between. `"battery": false` in simmixer.json
-//! turns it off.
+//! the charging cable), and the receiver is closed again in between. Off unless
+//! simmixer.json has `"battery": true`: it is suspected, not proven, of slowing
+//! the headset's audio in 0.2.11.
 //!
 //! The headset only knows its battery's voltage, so the percentage is an
 //! estimate and is shown in steps of 5.

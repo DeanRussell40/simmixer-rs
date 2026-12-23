@@ -35,7 +35,8 @@ pub struct MicCfg {
 pub struct Config {
     pub mic: MicCfg,
     pub popups: bool,
-    /// Show the G733's battery level.
+    /// Show the G733's battery level. Off unless asked for: it is suspected of
+    /// slowing the headset's audio (0.2.11, 23 Dec).
     pub battery: bool,
     pub speakers: String,
     pub boost: f64,
@@ -107,7 +108,7 @@ pub fn load() -> Result<Config, String> {
     };
     Ok(Config {
         mic,
-        battery: v["battery"].as_bool().unwrap_or(true),
+        battery: v["battery"].as_bool().unwrap_or(false),
         popups: v["popups"].as_bool().unwrap_or(true),
         speakers: v["speakers"].as_str().unwrap_or("").to_string(),
         boost: prof["boost"].as_f64().unwrap_or(2.5),

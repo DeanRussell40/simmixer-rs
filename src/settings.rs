@@ -853,7 +853,7 @@ impl SettingsApp {
                     root["popups"] = json!(pop);
                     changed = true;
                 }
-                let mut bat = root["battery"].as_bool().unwrap_or(true);
+                let mut bat = root["battery"].as_bool().unwrap_or(false);
                 if ui.checkbox(&mut bat, "Show the battery level (G733)").changed() {
                     root["battery"] = json!(bat);
                     changed = true;
