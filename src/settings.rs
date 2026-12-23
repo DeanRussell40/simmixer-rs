@@ -840,6 +840,15 @@ impl SettingsApp {
             row(ui, "Headset", s["output"].as_str().unwrap_or("").to_string());
             row(ui, "Output period", format!("{:.2} ms", s["period_ms"].as_f64().unwrap_or(0.0)));
             row(ui, "Windows volumes", s["volumes"].as_str().unwrap_or("").to_string());
+            ui.horizontal(|ui| {
+                ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new("Mic").color(t.soft)));
+                let m = &s["mic"];
+                if m["silent"].as_bool().unwrap_or(false) {
+                    ui.label(RichText::new("No sound at all. Check the mute button, the mic arm and that the headset is on, then say something.").color(t.warn));
+                } else {
+                    ui.label(if m["on"].as_bool().unwrap_or(true) { "OK" } else { "Clean-up is off" });
+                }
+            });
         });
         ui.add_space(14.0);
         card(ui, "Channels", |ui| {
