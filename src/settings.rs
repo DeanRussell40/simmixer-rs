@@ -277,8 +277,13 @@ fn style(ctx: &egui::Context) {
 /// known.
 fn glass<R>(ui: &mut egui::Ui, radius: f32, margin: impl Into<egui::Margin>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let under = ui.painter().add(Shape::Noop);
+    let right = ui.max_rect().right();
     let r = egui::Frame::new().inner_margin(margin).show(ui, add);
-    ui.painter().set(under, crate::glass::sheet(ui.ctx(), r.response.rect, radius));
+    let mut rect = r.response.rect;
+    if rect.left() < right {
+        rect.max.x = rect.max.x.min(right);
+    }
+    ui.painter().set(under, crate::glass::sheet(ui.ctx(), rect, radius));
     r.inner
 }
 
@@ -291,6 +296,55 @@ fn card<R>(ui: &mut egui::Ui, heading: &str, add: impl FnOnce(&mut egui::Ui) -> 
         }
         add(ui)
     })
+}
+
+/// Text that breaks onto more lines instead of widening its panel.
+fn para(ui: &mut egui::Ui, text: RichText) {
+    ui.add(egui::Label::new(text).wrap());
+}
+
+/// One line, cut with "..." where the space ends; the rest shows on hover.
+fn line(ui: &mut egui::Ui, text: RichText) {
+    ui.add(egui::Label::new(text).truncate());
+}
+
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max - 1).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// The engine's own words for its output, in plain ones.
+fn plain_output(mode: &str, period_ms: f64) -> String {
+    match mode.split_whitespace().next().unwrap_or("") {
+        "exclusive" => format!("Exclusive (lowest delay), {period_ms:.0} ms buffer"),
+        "shared" => format!("Shared with other apps, {period_ms:.0} ms buffer"),
+        _ => mode.to_string(),
+    }
+}
+
+const WRONG_OUTPUT: &str = "default output is '";
+
+/// The fault, short enough for the pill in the title row.
+fn plain_status(s: &str) -> String {
+    if s.starts_with(WRONG_OUTPUT) { "Windows is playing to the wrong device".into() } else { shorten(s, 44) }
+}
+
+fn plain_volumes(v: &str) -> String {
+    let v = v.trim_start_matches("WARNING ");
+    if let Some(name) = v.strip_prefix(WRONG_OUTPUT).and_then(|r| r.split("', not").next()) {
+        format!("Left alone, because Windows plays to {name}. Set the Windows default output to CABLE Input so knob 1 works.")
+    } else if v.contains("unknown") {
+        v.to_string()
+    } else if v.contains("raised") {
+        "Turned back up to 100%".into()
+    } else if v.contains("held at 100%") {
+        "Kept at 100%".into()
+    } else {
+        v.to_string()
+    }
 }
 
 /// The knob level, set like the logo: white, with a red copy set back up and
@@ -342,7 +396,7 @@ fn status_pill(ui: &mut egui::Ui, ok: bool, text: &str) {
     let row = |ui: &mut egui::Ui| {
         ui.horizontal(|ui| {
             // the title row runs right to left, so the text comes first
-            ui.label(RichText::new(text).size(15.0).color(if ok { t.ink } else { t.warn_ink }));
+            ui.label(RichText::new(plain_status(text)).size(15.0).color(if ok { t.ink } else { t.warn_ink }));
             let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
             let p = ui.painter();
             if ok {
@@ -498,14 +552,27 @@ impl eframe::App for SettingsApp {
                 if self.tab > 1 && area.width() > ROOMY {
                     area.min.x = area.max.x - 600.0;
                 }
+                // the scroll bar goes in the window's margin, beside the panels
+                let width = area.width();
+                area.max.x += 16.0;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                    egui::ScrollArea::vertical().id_salt(self.tab).show(ui, |ui| match self.tab {
-                        0 => self.mixer_tab(ui),
-                        1 => self.eq_tab(ui),
-                        2 => self.mic_tab(ui),
-                        3 => self.devices_tab(ui),
-                        _ => self.health_tab(ui),
+                    let shown = egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.set_max_width(width);
+                        match self.tab {
+                            0 => self.mixer_tab(ui),
+                            1 => self.eq_tab(ui),
+                            2 => self.mic_tab(ui),
+                            3 => self.devices_tab(ui),
+                            _ => self.health_tab(ui),
+                        }
                     });
+                    let view = shown.inner_rect;
+                    if shown.state.offset().y + view.height() < shown.content_size.y - 1.0 {
+                        crate::glass::fade_edge(ui, view, true);
+                    }
+                    if shown.state.offset().y > 1.0 {
+                        crate::glass::fade_edge(ui, view, false);
+                    }
                 });
             });
         self.save_if_due();
@@ -559,9 +626,9 @@ impl SettingsApp {
                     {
                         card(ui, "", |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(title(name, 26.0));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format!("Knob {knob}")).size(14.0).color(t.soft));
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| line(ui, title(name, 26.0)));
                                 });
                             });
                             let pct = st["percent"].as_i64();
@@ -570,8 +637,8 @@ impl SettingsApp {
                             });
                             meter(ui, st["level_db"].as_f64().unwrap_or(-60.0));
                             ui.add_space(4.0);
-                            ui.label(RichText::new(format!("EQ  {preset}")).size(14.0).color(t.soft));
-                            ui.label(RichText::new(source.split(" (").next().unwrap_or("")).size(14.0).color(t.soft));
+                            line(ui, RichText::new(format!("EQ  {preset}")).size(14.0).color(t.soft));
+                            line(ui, RichText::new(source.split(" (").next().unwrap_or("")).size(14.0).color(t.soft));
                         });
                     }
                 }
@@ -591,7 +658,9 @@ impl SettingsApp {
         }
         let names: Vec<String> = chans.iter().map(|c| c.1.clone()).collect();
         self.eq_chan = self.eq_chan.min(chans.len() - 1);
-        pills(ui, &names, &mut self.eq_chan);
+        let fit = ((ui.available_width() / names.len() as f32 - 30.0) / 9.0).clamp(5.0, 24.0) as usize;
+        let short: Vec<String> = names.iter().map(|n| shorten(n, fit)).collect();
+        pills(ui, &short, &mut self.eq_chan);
         ui.add_space(12.0);
         let i = self.eq_chan;
         let mut changed = false;
@@ -634,7 +703,7 @@ impl SettingsApp {
             ui.horizontal(|ui| {
                 ui.label("Mic");
                 let cur = m["source"].as_str().unwrap_or("").to_string();
-                egui::ComboBox::from_id_salt("micsrc").width(340.0).selected_text(&cur).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("micsrc").width(ui.available_width().min(340.0)).truncate().selected_text(&cur).show_ui(ui, |ui| {
                     for d in inputs.iter().filter(|d| !looks_like_cable(d)) {
                         if ui.selectable_label(*d == cur, d).clicked() {
                             m["source"] = json!(d);
@@ -706,7 +775,7 @@ impl SettingsApp {
                 ui.horizontal(|ui| {
                     ui.label("Play through");
                     let cur = root["speakers"].as_str().unwrap_or("").to_string();
-                    egui::ComboBox::from_id_salt("spk").width(340.0).selected_text(&cur).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("spk").width(ui.available_width().min(340.0)).truncate().selected_text(&cur).show_ui(ui, |ui| {
                         for d in &outputs {
                             if ui.selectable_label(*d == cur, d).clicked() {
                                 root["speakers"] = json!(d);
@@ -754,14 +823,14 @@ impl SettingsApp {
                 for i in 0..n {
                     let ch = &mut prof["channels"][i];
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{}", ch["knob"].as_u64().unwrap_or(0))).size(14.0).color(t.soft));
+                        caption(ui, 12.0, RichText::new(format!("{}", ch["knob"].as_u64().unwrap_or(0))).size(14.0).color(t.soft));
                         let mut name = ch["name"].as_str().unwrap_or("").to_string();
                         if ui.add(egui::TextEdit::singleline(&mut name).desired_width(170.0)).changed() {
                             ch["name"] = json!(name);
                             knob_changes = true;
                         }
                         let cur = ch["source"].as_str().unwrap_or("").to_string();
-                        egui::ComboBox::from_id_salt(format!("src{i}")).width(280.0).selected_text(&cur).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(format!("src{i}")).width(ui.available_width().min(280.0)).truncate().selected_text(&cur).show_ui(ui, |ui| {
                             for d in inputs.iter().filter(|d| looks_like_cable(d)) {
                                 if ui.selectable_label(d.starts_with(&cur), d).clicked() {
                                     ch["source"] = json!(d);
@@ -780,7 +849,7 @@ impl SettingsApp {
                 ui.label("Boost");
                 ui.add(egui::Slider::new(&mut boost, 1.0..=6.0).step_by(0.5));
             });
-            ui.label(RichText::new("Knob at 100% plays this many times louder; the limiter keeps it clean.").size(14.0).color(t.soft));
+            para(ui, RichText::new("Knob at 100% plays this many times louder; the limiter keeps it clean.").size(14.0).color(t.soft));
         });
         if boost != boost_now {
             self.profile()["boost"] = json!(boost);
@@ -829,19 +898,23 @@ impl SettingsApp {
         let s = self.status.clone();
         card(ui, "Engine", |ui| {
             if !self.status_fresh {
-                ui.label(RichText::new("The engine isn't running. Start it from the Start menu or the tray.").color(t.warn));
+                para(ui, RichText::new("The engine isn't running. Start it from the Start menu or the tray.").color(t.warn));
                 return;
             }
             let row = |ui: &mut egui::Ui, k: &str, v: String| {
                 ui.horizontal(|ui| {
                     caption(ui, 150.0, RichText::new(k).color(t.soft));
-                    ui.label(v);
+                    para(ui, RichText::new(v));
                 });
             };
             row(ui, "Version", s["version"].as_str().unwrap_or("").to_string());
-            row(ui, "Headset", s["output"].as_str().unwrap_or("").to_string());
-            row(ui, "Output period", format!("{:.2} ms", s["period_ms"].as_f64().unwrap_or(0.0)));
-            row(ui, "Windows volumes", s["volumes"].as_str().unwrap_or("").to_string());
+            row(ui, "Playing through", self.root["speakers"].as_str().unwrap_or("").to_string());
+            row(ui, "Connection", plain_output(s["output"].as_str().unwrap_or(""), s["period_ms"].as_f64().unwrap_or(0.0)));
+            row(ui, "Windows volume", plain_volumes(s["volumes"].as_str().unwrap_or("")));
+            let told = s["status"].as_str().unwrap_or("").starts_with(WRONG_OUTPUT) || s["mic"]["silent"].as_bool().unwrap_or(false);
+            if !s["ok"].as_bool().unwrap_or(true) && !told {
+                row(ui, "Problem", s["status"].as_str().unwrap_or("").to_string());
+            }
             ui.horizontal(|ui| {
                 caption(ui, 150.0, RichText::new("Mic").color(t.soft));
                 let m = &s["mic"];
@@ -858,13 +931,14 @@ impl SettingsApp {
         card(ui, "Channels", |ui| {
             for c in s["channels"].as_array().cloned().unwrap_or_default() {
                 ui.horizontal(|ui| {
-                    caption(ui, 150.0, RichText::new(c["name"].as_str().unwrap_or("")));
+                    caption(ui, 150.0, RichText::new(shorten(c["name"].as_str().unwrap_or(""), 18)));
                     let st = c["starves"].as_u64().unwrap_or(0);
                     let silent = c["silent_starves"].as_u64().unwrap_or(0);
-                    ui.label(RichText::new(if st == 0 { "no dropouts".to_string() } else { format!("{st} dropouts since start") }).color(if st == 0 { t.good } else { t.warn }));
+                    let mut text = if st == 0 { "no dropouts".to_string() } else { format!("{st} dropouts since start") };
                     if silent > 0 {
-                        ui.label(RichText::new(format!("(+{silent} while silent, not audible)")).size(14.0).color(t.soft));
+                        text += &format!(" ({silent} more while silent, not audible)");
                     }
+                    para(ui, RichText::new(text).color(if st == 0 { t.good } else { t.warn }));
                 });
             }
             ui.add_space(6.0);
@@ -895,4 +969,24 @@ pub fn run() {
     }
     let opts = eframe::NativeOptions { viewport: vp, ..Default::default() };
     let _ = eframe::run_native("SimMixer settings", opts, Box::new(|cc| Ok(Box::new(SettingsApp::new(cc)))));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_words_become_plain() {
+        assert_eq!(plain_output("exclusive I16 8ch, buffer 144 frames (3.00 ms), stream latency 3 ms", 3.0), "Exclusive (lowest delay), 3 ms buffer");
+        assert_eq!(plain_output("error: device gone", 0.0), "error: device gone");
+        assert_eq!(plain_volumes("default output 'CABLE Input': headset and cable held at 100%"), "Kept at 100%");
+        assert!(plain_volumes("WARNING default output is 'X', not CABLE Input - knob 1").contains("plays to X."));
+        assert_eq!(plain_status("default output is 'X', not CABLE Input"), "Windows is playing to the wrong device");
+    }
+
+    #[test]
+    fn long_names_are_cut() {
+        assert_eq!(shorten("Chat", 18), "Chat");
+        assert_eq!(shorten("Everything else that plays", 10).chars().count(), 10);
+    }
 }
