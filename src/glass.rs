@@ -122,7 +122,7 @@ fn paint_grain() -> egui::ColorImage {
             n ^= n << 13;
             n ^= n >> 17;
             n ^= n << 5;
-            let a = ((n >> 8) % 15) as u8;
+            let a = ((n >> 8) as f32 / (u32::MAX >> 8) as f32 * 11.9).round() as u8;
             Color32::from_rgba_premultiplied(a, a, a, 0)
         })
         .collect();
@@ -130,7 +130,7 @@ fn paint_grain() -> egui::ColorImage {
 }
 
 /// Quarter-size copy, blurred.
-fn soften(src: &[[u8; 3]], w: usize, h: usize, radius: usize) -> (Vec<[u8; 3]>, usize, usize) {
+fn soften(src: &[[u8; 3]], w: usize, h: usize, radius: f32) -> (Vec<[u8; 3]>, usize, usize) {
     let (sw, sh) = ((w / 4).max(1), (h / 4).max(1));
     let mut a = vec![[0f32; 3]; sw * sh];
     for y in 0..sh {
@@ -148,7 +148,10 @@ fn soften(src: &[[u8; 3]], w: usize, h: usize, radius: usize) -> (Vec<[u8; 3]>, 
         }
     }
     // three box blurs each way are close to a gaussian
+    // the ends of each box count in part, so the radius needn't be whole
     let r = radius as isize;
+    let end = radius - r as f32;
+    let total = 2.0 * radius + 1.0;
     let mut b = a.clone();
     for _ in 0..3 {
         for (n, lines, step, stride) in [(sw, sh, 1, sw), (sh, sw, sw, 1)] {
@@ -161,7 +164,8 @@ fn soften(src: &[[u8; 3]], w: usize, h: usize, radius: usize) -> (Vec<[u8; 3]>, 
                     }
                 }
                 for i in 0..n as isize {
-                    b[at(i)] = s.map(|k| k / (2 * r + 1) as f32);
+                    let (before, after) = (a[at(i - r - 1)], a[at(i + r + 1)]);
+                    b[at(i)] = std::array::from_fn(|c| (s[c] + end * (before[c] + after[c])) / total);
                     for c in 0..3 {
                         s[c] += a[at(i + r + 1)][c] - a[at(i - r)][c];
                     }
@@ -256,7 +260,7 @@ pub fn backdrop(ui: &egui::Ui) {
             None => load_picture().map(Arc::new),
         };
         let px = paint_backdrop(w, h, picture.as_deref());
-        let blur = (11.0 * ppp * cap / 4.0).round().max(1.0) as usize;
+        let blur = (10.2 * ppp * cap / 4.0).max(1.0);
         let (sp, sw, sh) = soften(&px, w, h, blur);
         let o = egui::TextureOptions::LINEAR;
         now = Some(Livery {
@@ -338,7 +342,7 @@ pub fn fade_edge(ui: &egui::Ui, view: Rect, bottom: bool) {
 }
 
 /// How much of the picture's light the frosting lets through, of 255.
-const HOLD: u8 = 84;
+const HOLD: u8 = 97;
 
 /// One sheet of frosted glass.
 pub fn sheet(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
@@ -381,9 +385,9 @@ pub fn sheet(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
     let mut light = egui::Mesh::default();
     let ring = contour(rect, radius, 0.0);
     for (p, _) in &ring {
-        light.colored_vertex(*p, glow(0.125 - 0.050 * (p.y - rect.top()) / rect.height().max(1.0)));
+        light.colored_vertex(*p, glow(0.10625 - 0.0425 * (p.y - rect.top()) / rect.height().max(1.0)));
     }
-    light.colored_vertex(rect.center(), glow(0.100));
+    light.colored_vertex(rect.center(), glow(0.085));
     for i in 0..n {
         light.add_triangle(i, (i + 1) % n, n);
     }
@@ -430,6 +434,14 @@ mod tests {
             let (s, left, top) = place(w, h, 2688.0, 1512.0);
             assert!(left <= 0.0 && left + 2688.0 * s >= w - 0.01);
             assert!(top <= 0.0 && top + 1512.0 * s >= h * 0.79);
+        }
+    }
+
+    #[test]
+    fn softening_keeps_flat_colour_flat() {
+        for radius in [1.0, 2.55, 3.0] {
+            let (px, ..) = soften(&[[90, 20, 40]; 64 * 64], 64, 64, radius);
+            assert!(px.iter().all(|p| p.iter().zip([90, 20, 40]).all(|(a, b)| a.abs_diff(b) <= 1)));
         }
     }
 
