@@ -227,7 +227,8 @@ impl MicChain {
 /// Spots a mic that sends nothing at all (muted, boom loose, headset off).
 /// The G733 gates to exact zeros whenever nobody talks, so silence is normal
 /// for minutes at a time in a race: warn after a minute if nothing has been
-/// heard since start, but only after five once the mic has worked.
+/// heard since start, but only after five once the mic has worked. Only time
+/// with an app recording the mic counts, so an unused headset never warns.
 #[derive(Default)]
 pub struct SilenceWatch {
     heard: bool,
@@ -240,16 +241,17 @@ impl SilenceWatch {
     const NEVER_HEARD: Duration = Duration::from_secs(60);
     const WENT_QUIET: Duration = Duration::from_secs(300);
 
-    /// `sound`: anything above FLOOR since the last call, `dt` ago. Returns
-    /// whether to warn; any sound clears it at once.
-    pub fn tick(&mut self, sound: bool, dt: Duration) -> bool {
+    /// `sound`: anything above FLOOR since the last call, `dt` ago; `in_use`:
+    /// an app is recording the cleaned mic. Returns whether to warn; any
+    /// sound clears it at once.
+    pub fn tick(&mut self, sound: bool, in_use: bool, dt: Duration) -> bool {
         if sound {
             self.heard = true;
             self.quiet = Duration::ZERO;
-        } else {
+        } else if in_use {
             self.quiet += dt;
         }
-        self.quiet >= if self.heard { Self::WENT_QUIET } else { Self::NEVER_HEARD }
+        in_use && self.quiet >= if self.heard { Self::WENT_QUIET } else { Self::NEVER_HEARD }
     }
 }
 
@@ -302,14 +304,17 @@ mod tests {
     #[test]
     fn silent_mic_warns_but_pauses_do_not() {
         let s = Duration::from_secs(1);
-        let run = |w: &mut SilenceWatch, n: u32| (0..n).map(|_| w.tick(false, s)).last().unwrap();
+        let run = |w: &mut SilenceWatch, n: u32| (0..n).map(|_| w.tick(false, true, s)).last().unwrap();
         let mut w = SilenceWatch::default();
+        assert!((0..9999).all(|_| !w.tick(false, false, s))); // nobody is using the mic
         assert!(!run(&mut w, 59));
         assert!(run(&mut w, 1)); // never heard: a minute
-        assert!(!w.tick(true, s)); // one word clears it
+        assert!(!w.tick(false, false, s)); // the app let go
+        assert!(w.tick(false, true, s));
+        assert!(!w.tick(true, true, s)); // one word clears it
         assert!(!run(&mut w, 299)); // a long quiet stint is normal
         assert!(run(&mut w, 1));
-        assert!(!w.tick(true, s));
+        assert!(!w.tick(true, true, s));
     }
 
     #[test]

@@ -101,6 +101,8 @@ fn main() {
     let mic_levels = Arc::new(Mutex::new((0.0f32, 0.0f32)));
     let mic_heard = Arc::new(AtomicBool::new(false));
     let mic_on = cfg.mic.on && !cfg.mic.source.is_empty();
+    // the end of the cable that iRacing, Discord and co. record from
+    let mic_listen = cfg.mic.out.replace("Input", "Output");
     let mut mic_mail = None;
     if mic_on {
         let (mtx, mut mrx) = rtrb::RingBuffer::<live::MicUpdate>::new(4);
@@ -239,6 +241,7 @@ fn main() {
             cinfo: names.iter().cloned().zip(cinfo.iter().cloned()).collect(),
             mic_levels: mic_levels.clone(),
             mic_heard: mic_on.then(|| mic_heard.clone()),
+            mic_listen,
             rst: rst.clone(),
             log: log.clone(),
         };
@@ -288,6 +291,7 @@ struct StatusSources {
     mic_levels: Arc<Mutex<(f32, f32)>>,
     /// set by the mic thread when it hears anything; None when the mic is off
     mic_heard: Option<Arc<AtomicBool>>,
+    mic_listen: String,
     rst: Arc<RenderStats>,
     log: std::path::PathBuf,
 }
@@ -304,6 +308,9 @@ fn status_loop(s: StatusSources) {
     let started = std::time::Instant::now();
     let mut mic_watch = mic::SilenceWatch::default();
     let mut mic_silent = false;
+    let mut mic_in_use = false;
+    let mut ticks = 0u32;
+    wasapi::com_init();
     const TICK: Duration = Duration::from_millis(250);
     loop {
         std::thread::sleep(TICK);
@@ -353,13 +360,17 @@ fn status_loop(s: StatusSources) {
             problem = Some("A channel just ran short of audio (dropout)".into());
         }
         if let Some(h) = &s.mic_heard {
-            let silent = mic_watch.tick(h.swap(false, Relaxed), TICK);
+            if ticks % 8 == 0 {
+                mic_in_use = wasapi::recorded_by_others(&s.mic_listen).unwrap_or(false);
+            }
+            ticks = ticks.wrapping_add(1);
+            let silent = mic_watch.tick(h.swap(false, Relaxed), mic_in_use, TICK);
             if silent != mic_silent {
                 mic_silent = silent;
                 log_line(&s.log, if silent {
-                    "mic       WARNING no sound at all from the mic - muted, unplugged or headset off?"
+                    "mic       WARNING an app is using the mic but it sends no sound at all - muted, unplugged or headset off?"
                 } else {
-                    "mic       sound is coming from the mic again"
+                    "mic       silent-mic warning cleared"
                 });
             }
             if problem.is_none() && silent {
