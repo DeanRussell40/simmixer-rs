@@ -175,6 +175,17 @@ impl Resampler {
         (self.len as f64 - self.pos - (TAPS / 2) as f64).max(0.0)
     }
 
+    /// Frames from the read position on.
+    pub fn unplayed(&self) -> usize {
+        self.len.saturating_sub(self.pos as usize)
+    }
+
+    /// How many of those come before the first one louder than `floor`.
+    pub fn quiet_frames(&self, floor: f32) -> usize {
+        let from = (self.pos as usize).min(self.len);
+        self.hist[from..self.len].iter().take_while(|f| f[0].abs().max(f[1].abs()) <= floor).count()
+    }
+
     pub fn clear(&mut self) {
         self.len = 0;
         self.pos = 0.0;

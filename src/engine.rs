@@ -54,6 +54,14 @@ const MARGIN_MIN_MS: f64 = 6.0;
 const MARGIN_MAX_MS: f64 = 40.0;
 const PPM_STEADY: f64 = 500.0;
 const PPM_FAST: f64 = 10000.0; // 1 %, only while more than 10 ms too full
+/// Below this a channel counts as silent.
+const QUIET: f32 = 0.0015;
+/// An unused cable delivers slower than real time and drains the cushion. This
+/// far under the margin, a silent channel waits for it to refill.
+const REST_BELOW_MS: f64 = 3.0;
+const LUMP_MAX_MS: f64 = 20.0;
+/// Only a gap in sound that has lasted this long says the margin is too small.
+const SETTLED: u64 = 48000;
 
 /// Mailboxes for changing a channel's EQ while it plays. New EQs arrive from
 /// the settings window; replaced ones go back to be freed off the audio
@@ -84,6 +92,9 @@ pub struct ChannelDsp {
     clean_frames: u64,
     fade_in: usize,
     recent_peak: f32,
+    sounding: u64, // frames since the channel was last silent
+    dry: usize,    // frames rendered since input last arrived
+    lump: f64,     // longest recent `dry`
     scratch: Vec<[f32; 2]>,
     xfer: Vec<[f32; 2]>,
 }
@@ -110,6 +121,9 @@ impl ChannelDsp {
             clean_frames: 0,
             fade_in: 0,
             recent_peak: 0.0,
+            sounding: 0,
+            dry: 0,
+            lump: 0.0,
             scratch: vec![[0.0; 2]; max_block],
             xfer: vec![[0.0; 2]; HIST],
         }
@@ -158,11 +172,14 @@ impl ChannelDsp {
         }
     }
 
-    fn pull_ring(&mut self) {
+    fn pull_ring(&mut self, block: usize) {
         let want = self.cons.slots().min(self.rs.space());
         if want == 0 {
+            self.dry += block;
             return;
         }
+        self.lump = (self.lump * 0.9999).max((self.dry as f64).min(LUMP_MAX_MS * RATE / 1000.0));
+        self.dry = 0;
         if let Ok(chunk) = self.cons.read_chunk(want) {
             let (a, b) = chunk.as_slices();
             let n = a.len() + b.len();
@@ -177,21 +194,39 @@ impl ChannelDsp {
         self.rs.held() + self.cons.slots() as f64
     }
 
+    /// Follow whether the channel is carrying sound (~0.5 s memory).
+    fn heard(&mut self, pk: f32, n: usize) {
+        self.recent_peak = pk.max(self.recent_peak * 0.99);
+        self.sounding = if self.recent_peak > QUIET { self.sounding + n as u64 } else { 0 };
+    }
+
     /// Render n frames of this channel and add them (with gain) into mix.
     pub fn render_add(&mut self, mix: &mut [[f32; 2]], period: usize) {
         let n = mix.len();
-        self.pull_ring();
+        self.pull_ring(n);
         let st = self.stats.clone();
 
+        // Refill in the silence, so the next sound doesn't meet an empty cushion.
+        if self.state == State::Running
+            && self.fill() < self.margin - REST_BELOW_MS * RATE / 1000.0
+            && self.rs.quiet_frames(QUIET) == self.rs.unplayed()
+        {
+            self.state = State::Priming;
+            self.integ = 0.0;
+        }
         if self.state == State::Priming {
-            // start once there is the margin plus one block of input
-            if self.fill() >= self.margin + period as f64 {
+            // start with enough to be at the margin when the next lump is due,
+            // less any silence beyond that
+            let over = self.fill() - (self.margin + self.lump + period as f64);
+            if over >= 0.0 {
+                self.rs.skip(over.min(self.rs.quiet_frames(QUIET).saturating_sub(256) as f64));
                 self.state = State::Running;
                 self.fade_in = 256;
                 self.rs.ratio = 1.0;
                 self.win_min = f64::MAX;
                 self.win_n = 0;
             } else {
+                self.heard(0.0, n);
                 st.silent_blocks.fetch_add(1, Relaxed);
                 return;
             }
@@ -219,10 +254,13 @@ impl ChannelDsp {
             self.integ = 0.0;
             // A gap on a channel that was silent can't be heard (CABLE-C
             // delivers late now and then while idle). Count it separately
-            // and don't make the channel slower because of it.
-            if self.recent_peak > 0.0015 {
-                self.clean_frames = 0;
-                self.margin = (self.margin + 2.0 * RATE / 1000.0).min(MARGIN_MAX_MS * RATE / 1000.0);
+            // and don't make the channel slower because of it, nor for a gap
+            // just after sound starts.
+            if self.recent_peak > QUIET {
+                if self.sounding >= SETTLED {
+                    self.clean_frames = 0;
+                    self.margin = (self.margin + 2.0 * RATE / 1000.0).min(MARGIN_MAX_MS * RATE / 1000.0);
+                }
                 st.starves.fetch_add(1, Relaxed);
             } else {
                 st.silent_starves.fetch_add(1, Relaxed);
@@ -249,8 +287,7 @@ impl ChannelDsp {
         for fr in out.iter() {
             pk = pk.max(fr[0].abs()).max(fr[1].abs());
         }
-        // ~0.5 s memory of whether this channel is carrying sound
-        self.recent_peak = pk.max(self.recent_peak * 0.99);
+        self.heard(pk, n);
         let prev = f32::from_bits(st.peak_bits.load(Relaxed));
         if pk > prev {
             st.peak_bits.store(pk.to_bits(), Relaxed);
@@ -325,5 +362,74 @@ impl Mixer {
         }
         self.limiter.process(mix);
         &self.mix[..n]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOCK: usize = 144;
+
+    /// A VB-Cable as measured: 20 ms lumps, and only ~43000 frames a second
+    /// while no app plays into it. `sound(frame)` says when one does; lumps
+    /// for which `lost` is true never arrive. Returns the peak of each block.
+    fn play(secs: usize, sound: impl Fn(usize) -> bool, lost: impl Fn(usize) -> bool) -> (Arc<ChanStats>, Vec<f32>) {
+        let st = Arc::new(ChanStats::new(1.0));
+        let (mut prod, cons) = rtrb::RingBuffer::<[f32; 2]>::new(HIST);
+        let mut ch = ChannelDsp::new(st.clone(), cons, Eq::new(&[0.0; 10], false), 4800);
+        let (mut heard, mut next, mut lump) = (Vec::new(), 0, 0);
+        for b in 0..secs * 48000 / BLOCK {
+            while next <= b * BLOCK {
+                let on = sound(next);
+                if !lost(lump) {
+                    for i in 0..960 {
+                        let v = if on { 0.1 * ((next + i) as f32 * 0.2).sin() } else { 0.0 };
+                        let _ = prod.push([v, v]);
+                    }
+                }
+                lump += 1;
+                next += if on { 960 } else { 1072 };
+            }
+            let mut mix = [[0.0f32; 2]; BLOCK];
+            ch.render_add(&mut mix, BLOCK);
+            heard.push(mix.iter().fold(0.0f32, |m, f| m.max(f[0].abs())));
+        }
+        (st, heard)
+    }
+
+    fn margin_ms(st: &ChanStats) -> f64 {
+        st.margin_frames.load(Relaxed) as f64 / 48.0
+    }
+
+    #[test]
+    fn sound_that_comes_and_goes_has_no_dropouts() {
+        // 0.8 s of sound after gaps of 0.3 to 2.2 s
+        let on = |f: usize| {
+            let (mut t, mut k) = (48000 * 2, 0);
+            while t + 38400 <= f {
+                t += 38400 + 14400 + (k * 7919) % 91200;
+                k += 1;
+            }
+            f >= t
+        };
+        let (st, _) = play(110, on, |_| false);
+        assert_eq!(st.starves.load(Relaxed), 0);
+        assert!(margin_ms(&st) <= MARGIN_START_MS, "margin {}", margin_ms(&st));
+    }
+
+    #[test]
+    fn late_input_in_steady_sound_still_raises_the_margin() {
+        let (st, _) = play(20, |_| true, |l| l > 250 && l % 200 == 0);
+        assert!(st.starves.load(Relaxed) > 0);
+        assert!(margin_ms(&st) > MARGIN_START_MS, "margin {}", margin_ms(&st));
+    }
+
+    #[test]
+    fn a_whole_burst_gets_through() {
+        let on = |f: usize| (48000 * 5..48000 * 6).contains(&f);
+        let (_, heard) = play(8, on, |_| false);
+        let frames = heard.iter().filter(|p| **p > 0.05).count() * BLOCK;
+        assert!((47000..49500).contains(&frames), "{frames} frames heard");
     }
 }
