@@ -60,7 +60,7 @@ fn load_picture() -> Option<image::RgbImage> {
 }
 
 /// Where the picture goes: it fills the width and the top part of the window,
-/// set high so its subject clears the panels, and fades to black below.
+/// set high so its subject clears the panels; its reflection fills the rest.
 /// Returns scale, left and top.
 fn place(w: f32, h: f32, pw: f32, ph: f32) -> (f32, f32, f32) {
     const RAISE: f32 = 0.13; // share of the picture cut off the top
@@ -86,12 +86,15 @@ fn paint_backdrop(w: usize, h: usize, picture: Option<&image::RgbImage>) -> Vec<
             let c = if let Some((p, left, top)) = &fitted {
                 let (px, py) = ((x as i64 - left).clamp(0, p.width() as i64 - 1), y as i64 - top);
                 let end = p.height() as f32;
-                let fade = ((end - py as f32) / (end * 0.22)).clamp(0.0, 1.0);
+                // below the picture the wet floor carries on as its own
+                // reflection, getting darker
+                let row = if py as f32 >= end { (2.0 * end) as i64 - 1 - py } else { py };
+                let drop = ((py as f32 / end - 0.80) / 0.42).clamp(0.0, 1.0);
                 // the scenery above the subject stays in the background
                 let down = ((py as f32 / end - 0.13) / 0.24).clamp(0.0, 1.0);
-                let fade = fade * (0.72 + 0.28 * down);
-                let q = p.get_pixel(px as u32, py.clamp(0, p.height() as i64 - 1) as u32).0;
-                std::array::from_fn(|i| 7.0 + (q[i] as f32 - 7.0) * fade * fade * (3.0 - 2.0 * fade))
+                let keep = (1.0 - 0.80 * drop) * (0.72 + 0.28 * down);
+                let q = p.get_pixel(px as u32, row.clamp(0, p.height() as i64 - 1) as u32).0;
+                std::array::from_fn(|i| 7.0 + (q[i] as f32 - 7.0) * keep)
             } else {
                 let sweep = v + x as f32 / wf * 0.16;
                 let strip = bump(sweep, 0.17, 0.035) + 0.55 * bump(sweep, 0.30, 0.016);
@@ -313,6 +316,25 @@ fn glow(a: f32) -> Color32 {
     // no alpha: added to what is underneath
     let a = (a * 255.0) as u8;
     Color32::from_rgba_premultiplied(a, a, a, 0)
+}
+
+/// Let a scrolling view melt into the backdrop at its bottom or top edge
+/// instead of being cut off.
+pub fn fade_edge(ui: &egui::Ui, view: Rect, bottom: bool) {
+    let Some(l) = livery(ui.ctx()) else { return };
+    let screen = ui.ctx().content_rect();
+    // shadows spill sideways, so cover a little more than the view
+    let (x0, x1) = (view.left() - 30.0, view.right() + 30.0);
+    let (solid, clear) = if bottom { (view.bottom() + 1.0, view.bottom() - 34.0) } else { (view.top() - 1.0, view.top() + 34.0) };
+    let mut m = egui::Mesh::with_texture(l.sharp.id());
+    for (y, c) in [(solid, Color32::WHITE), (clear, Color32::TRANSPARENT)] {
+        for x in [x0, x1] {
+            m.vertices.push(epaint::Vertex { pos: egui::pos2(x, y), uv: egui::pos2((x - screen.left()) / screen.width(), (y - screen.top()) / screen.height()), color: c });
+        }
+    }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    ui.painter().add(Shape::mesh(m));
 }
 
 /// How much of the picture's light the frosting lets through, of 255.
