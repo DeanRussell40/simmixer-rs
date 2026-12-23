@@ -108,6 +108,14 @@ mod tests {
     use super::name_key;
 
     #[test]
+    fn bracket_tails_pair_cable_ends() {
+        use super::bracket_tail;
+        assert_eq!(bracket_tail("CABLE-B Output (VB-Audio Cable B)"), bracket_tail("Speakers (VB-Audio Cable B)"));
+        assert_ne!(bracket_tail("CABLE Output (VB-Audio Virtual Cable)"), bracket_tail("CABLE-A Input (VB-Audio Cable A)"));
+        assert_eq!(bracket_tail("no brackets"), None);
+    }
+
+    #[test]
     fn keys_ignore_driver_wording() {
         let a = name_key("Speakers (2- Logitech G733 Gaming Headset)");
         let b = name_key("Headphones (G733 Gaming Headset)");
@@ -123,6 +131,25 @@ mod tests {
 }
 
 /// Friendly names of the active endpoints (for the settings window).
+/// The playing end of the cable a capture endpoint belongs to. VB-Cable's two
+/// ends share the part in brackets ("CABLE-B Output (VB-Audio Cable B)" and
+/// "Speakers (VB-Audio Cable B)"), while the first word varies by driver.
+pub fn partner_render(capture_name: &str) -> Option<String> {
+    let tail = bracket_tail(capture_name)?;
+    let hits: Vec<String> = list_devices(true).into_iter().filter(|r| bracket_tail(r).as_deref() == Some(tail.as_str())).collect();
+    if hits.len() == 1 {
+        hits.into_iter().next()
+    } else {
+        None
+    }
+}
+
+pub fn bracket_tail(name: &str) -> Option<String> {
+    let a = name.rfind('(')?;
+    let b = name[a..].find(')')? + a;
+    Some(name[a..=b].to_lowercase())
+}
+
 pub fn list_devices(render: bool) -> Vec<String> {
     let r: windows::core::Result<Vec<String>> = (|| unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;

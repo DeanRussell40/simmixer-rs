@@ -107,7 +107,7 @@ fn main() {
     if cfg.keep_fed {
         let mut fed_info = Vec::new();
         for c in cfg.channels.iter().filter(|c| !c.direct && c.source.to_uppercase().contains("CABLE")) {
-            let play_end = c.source.replace("Output", "Input");
+            let play_end = wasapi::partner_render(&c.source).unwrap_or_else(|| c.source.replace("Output", "Input"));
             let info = Arc::new(Mutex::new(RenderInfo { mode: "starting".into() }));
             let fill = Box::new(|out: &mut [[f32; 2]]| {
                 for fr in out.iter_mut() {
