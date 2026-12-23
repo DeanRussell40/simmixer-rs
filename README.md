@@ -6,6 +6,9 @@ channels to the headset:
 
 - WASAPI event-driven, headset in exclusive mode at its minimum period
   (falls back to the low-latency shared stream)
+- a watchdog on that stream: if the headset starts asking for sound too slowly
+  (the robot-voice fault), it tops the queue up, restarts the stream or
+  reopens the device, and says so in the log
 - per-channel lock-free ring, adaptive cushion and windowed-sinc resampler
   (drift and jitter without stretch/skip clicks)
 - the same 10-band EQ, knob curve and gains as SimMixer, look-ahead limiter

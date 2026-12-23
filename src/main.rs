@@ -19,6 +19,7 @@ mod ui;
 mod updater;
 mod volumes;
 mod wasapi;
+mod watchdog;
 
 use engine::{ChanStats, ChannelDsp, Mixer};
 use std::collections::HashMap;
@@ -335,6 +336,7 @@ fn status_loop(s: StatusSources) {
     let mut mic_silent = false;
     let mut mic_in_use = false;
     let mut ticks = 0u32;
+    let mut repairs = [0u64; 3];
     wasapi::com_init();
     const TICK: Duration = Duration::from_millis(250);
     loop {
@@ -402,6 +404,13 @@ fn status_loop(s: StatusSources) {
                 problem = Some("Your mic is silent - check its mute button".into());
             }
         }
+        let r = [&s.rst.topped_up, &s.rst.restarted, &s.rst.reopened].map(|c| c.load(Relaxed));
+        for (i, what) in ["wrote the missing buffer", "restarted it", "reopened the device"].iter().enumerate() {
+            if r[i] > repairs[i] {
+                log_line(&s.log, &format!("output    slowed down; {what} ({} times so far)", r[i]));
+            }
+        }
+        repairs = r;
         let (mi, mo) = *s.mic_levels.lock().unwrap();
         let battery = *s.battery.lock().unwrap();
         let v = serde_json::json!({

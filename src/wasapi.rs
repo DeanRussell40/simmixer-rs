@@ -1,6 +1,7 @@
 //! WASAPI plumbing: find endpoints by name, event-driven capture and render.
 
 use crate::engine::{ChanStats, Mixer};
+use crate::watchdog::{Repair, Watchdog};
 use rtrb::Producer;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -403,6 +404,10 @@ pub struct RenderStats {
     pub period_us: AtomicU64,
     pub limiter_frames: AtomicU64,
     pub clamped: AtomicU64,
+    /// repairs of a slowed-down output, by kind (see watchdog.rs)
+    pub topped_up: AtomicU64,
+    pub restarted: AtomicU64,
+    pub reopened: AtomicU64,
 }
 
 pub struct RenderInfo {
@@ -433,20 +438,24 @@ pub fn render_thread(
 ) {
     com_init();
     let _mm = mmcss();
+    let mut dog = Watchdog::default();
     while !stop.load(Relaxed) {
-        if let Err(e) = run_render(&speakers, period_ms, exclusive, &mut mixer, &rst, &info, &tap, &stop) {
+        if let Err(e) = run_render(&speakers, period_ms, exclusive, &mut mixer, &mut dog, &rst, &info, &tap, &stop) {
             info.lock().unwrap().mode = format!("error: {e}");
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
     }
 }
 
+/// Plays until stopped (or until the watchdog wants the device reopened, which
+/// also returns Ok).
 #[allow(clippy::too_many_arguments)]
 fn run_render(
     speakers: &str,
     period_ms: Option<f64>,
     exclusive: bool,
     mixer: &mut Mixer,
+    dog: &mut Watchdog,
     rst: &RenderStats,
     info: &Mutex<RenderInfo>,
     tap: &Option<Arc<Mutex<Tap>>>,
@@ -546,6 +555,9 @@ fn run_render(
             if last_ev > 0.0 && t0 - last_ev > 2.0 * period_s {
                 rst.late_events.fetch_add(1, Relaxed);
             }
+            // shared mode drops to other rhythms by design; only the exclusive
+            // stream has to be fed on every beat
+            let repair = if excl && last_ev > 0.0 { dog.request(t0 - last_ev, period_s) } else { None };
             last_ev = t0;
             let n = if excl { buf_frames } else { buf_frames - client.GetCurrentPadding()? };
             if n == 0 {
@@ -586,6 +598,36 @@ fn run_render(
             }
             rst.limiter_frames.store(mixer.limiter.active_frames, Relaxed);
             rst.clamped.store(mixer.limiter.clamped, Relaxed);
+
+            match repair {
+                None => {}
+                Some(Repair::TopUp) => {
+                    rst.topped_up.fetch_add(1, Relaxed);
+                    // refused if the queue turns out to be full; the watchdog
+                    // goes on to the next repair if this one didn't help
+                    if let Ok(p) = rc.GetBuffer(buf_frames) {
+                        write_out(p, mixer.render(buf_frames as usize, period_frames), fmt);
+                        rc.ReleaseBuffer(buf_frames, 0)?;
+                        written += buf_frames as u64;
+                    }
+                }
+                Some(Repair::Restart) => {
+                    rst.restarted.fetch_add(1, Relaxed);
+                    client.Stop()?;
+                    client.Reset()?;
+                    let p = rc.GetBuffer(buf_frames)?;
+                    write_out(p, mixer.render(buf_frames as usize, period_frames), fmt);
+                    rc.ReleaseBuffer(buf_frames, 0)?;
+                    // Reset puts the stream's clock back to zero
+                    written = buf_frames as u64;
+                    client.Start()?;
+                    last_ev = 0.0;
+                }
+                Some(Repair::Reopen) => {
+                    rst.reopened.fetch_add(1, Relaxed);
+                    break;
+                }
+            }
         }
         let _ = client.Stop();
         let _ = CloseHandle(ev);
