@@ -47,6 +47,8 @@ fn main() {
         return;
     }
     let tap_on = std::env::args().any(|a| a == "--tap");
+    let windows_start = std::env::args().any(|a| a == autostart::FLAG);
+    autostart::upgrade();
     let cfg = match config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -229,6 +231,13 @@ fn main() {
         popups: live.popups.clone(),
         status: vstatus.clone(),
         log_path: log.clone(),
+        restart: {
+            let (s2, l2) = (stop.clone(), log.clone());
+            Box::new(move || {
+                log_line(&l2, "update    restarting into the installed version");
+                restart_self(&s2)
+            })
+        },
     });
     {
         // live state for the settings window, four times a second
@@ -247,11 +256,11 @@ fn main() {
         };
         std::thread::Builder::new().name("status".into()).spawn(move || status_loop(st)).unwrap();
     }
-    if !tap_on {
+    if windows_start && !tap_on {
         let (s2, l2) = (stop.clone(), log.clone());
         std::thread::Builder::new()
             .name("updater".into())
-            .spawn(move || updater::update_thread(move |m| log_line(&l2, m), move || restart_self(&s2)))
+            .spawn(move || updater::update_at_start(move |m| log_line(&l2, m), move || restart_self(&s2)))
             .unwrap();
     }
     {
@@ -274,7 +283,7 @@ fn main() {
 fn restart_self(stop: &AtomicBool) {
     stop.store(true, Relaxed);
     std::thread::sleep(Duration::from_millis(400));
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != autostart::FLAG).collect();
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).args(args).spawn();
     }

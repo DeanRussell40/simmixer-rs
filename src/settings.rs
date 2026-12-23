@@ -7,8 +7,9 @@
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use crate::updater::{self, Progress};
 
 // ---- theme ---------------------------------------------------------------
 pub struct Theme {
@@ -123,6 +124,7 @@ pub struct SettingsApp {
     status: Value,
     status_fresh: bool,
     status_read: Instant,
+    update: Arc<Mutex<Progress>>,
 }
 
 fn json_path() -> std::path::PathBuf {
@@ -155,6 +157,7 @@ impl SettingsApp {
             status: Value::Null,
             status_fresh: false,
             status_read: Instant::now() - Duration::from_secs(10),
+            update: Arc::new(Mutex::new(Progress::Idle)),
         };
         if let Ok(t) = std::env::var("SIMMIXER_SETTINGS_TAB") {
             app.tab = t.parse().unwrap_or(0).min(TABS.len() - 1);
@@ -822,6 +825,39 @@ impl SettingsApp {
         }
     }
 
+    /// "Check for updates" and what came of it; installs only on a second click.
+    fn updates_card(&mut self, ui: &mut egui::Ui) {
+        let t = th();
+        let (mut check, mut install) = (false, None);
+        card(ui, "Updates", |ui| {
+            ui.horizontal(|ui| {
+                let p = self.update.lock().unwrap();
+                let idle = !matches!(*p, Progress::Working(_) | Progress::Installed(_));
+                check = ui.add_enabled(idle, egui::Button::new("Check for updates")).clicked();
+                let (text, c) = match &*p {
+                    Progress::Idle => ("Also checked when SimMixer starts with Windows.".to_string(), t.soft),
+                    Progress::Working(s) => (s.to_string(), t.soft),
+                    Progress::UpToDate => (format!("You have the latest version ({}).", env!("CARGO_PKG_VERSION")), t.good),
+                    Progress::Found(rel) => (format!("{} is out.", rel.tag), t.ink),
+                    Progress::Failed(e) => (e.clone(), t.warn),
+                    Progress::Installed(s) => (s.clone(), t.good),
+                };
+                ui.label(RichText::new(text).color(c));
+                if let Progress::Found(rel) = &*p {
+                    if ui.button("Install (sound stops for a few seconds)").clicked() {
+                        install = Some(rel.clone());
+                    }
+                }
+            });
+        });
+        if check {
+            updater::check_from_settings(self.update.clone());
+        } else if let Some(rel) = install {
+            let log = crate::config::home().join("simmixer_engine.log");
+            updater::install_from_settings(rel, self.update.clone(), move |m| crate::log_line(&log, m));
+        }
+    }
+
     fn health_tab(&mut self, ui: &mut egui::Ui) {
         let t = th();
         let s = self.status.clone();
@@ -850,6 +886,8 @@ impl SettingsApp {
                 }
             });
         });
+        ui.add_space(14.0);
+        self.updates_card(ui);
         ui.add_space(14.0);
         card(ui, "Channels", |ui| {
             for c in s["channels"].as_array().cloned().unwrap_or_default() {
