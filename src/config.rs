@@ -35,6 +35,8 @@ pub struct MicCfg {
 pub struct Config {
     pub mic: MicCfg,
     pub popups: bool,
+    /// Show the G733's battery level.
+    pub battery: bool,
     pub speakers: String,
     pub boost: f64,
     pub knob_port: Option<String>,
@@ -105,6 +107,7 @@ pub fn load() -> Result<Config, String> {
     };
     Ok(Config {
         mic,
+        battery: v["battery"].as_bool().unwrap_or(true),
         popups: v["popups"].as_bool().unwrap_or(true),
         speakers: v["speakers"].as_str().unwrap_or("").to_string(),
         boost: prof["boost"].as_f64().unwrap_or(2.5),

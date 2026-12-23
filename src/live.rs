@@ -25,6 +25,7 @@ pub struct Live {
     pub percents: Arc<Mutex<HashMap<u32, i32>>>,
     pub names: Arc<Mutex<HashMap<u32, String>>>,
     pub popups: Arc<std::sync::atomic::AtomicBool>,
+    pub battery: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Fields that decide which devices/streams are open.
@@ -92,6 +93,10 @@ impl Live {
         if old.popups != new.popups {
             self.popups.store(new.popups, Relaxed);
             done.push("popups".into());
+        }
+        if old.battery != new.battery {
+            self.battery.store(new.battery, Relaxed);
+            done.push(format!("battery {}", if new.battery { "on" } else { "off" }));
         }
         if mic_changed(&old.mic, &new.mic) {
             if let Some((tx, _)) = self.mic.as_mut() {

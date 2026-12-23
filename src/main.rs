@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
+mod battery;
 mod config;
 mod dsp;
 mod engine;
@@ -205,6 +206,7 @@ fn main() {
         percents: percents.clone(),
         names: Arc::new(Mutex::new(cfg.channels.iter().filter(|c| !c.direct).map(|c| (c.knob, c.name.clone())).collect())),
         popups: Arc::new(AtomicBool::new(cfg.popups)),
+        battery: Arc::new(AtomicBool::new(cfg.battery)),
     };
     if let Some(port) = cfg.knob_port.clone() {
         let (ks, pc, lc, boost) = (kstatus.clone(), percents.clone(), last_change.clone(), boost.clone());
@@ -225,12 +227,23 @@ fn main() {
             .unwrap();
     }
 
+    let headset_battery = battery::Shared::default();
+    {
+        let in_use = battery::is_g733(&cfg.speakers) || (mic_on && battery::is_g733(&cfg.mic.source));
+        let (on, shown, s2, l2) = (live.battery.clone(), headset_battery.clone(), stop.clone(), log.clone());
+        std::thread::Builder::new()
+            .name("battery".into())
+            .spawn(move || battery::battery_thread(in_use, on, shown, s2, move |m| log_line(&l2, m)))
+            .unwrap();
+    }
+
     let ui_state = Arc::new(ui::UiState {
         names: live.names.clone(),
         percents: percents.clone(),
         last_change,
         popups: live.popups.clone(),
         status: vstatus.clone(),
+        battery: headset_battery.clone(),
         log_path: log.clone(),
         restart: {
             let (s2, l2) = (stop.clone(), log.clone());
@@ -253,6 +266,7 @@ fn main() {
             mic_heard: mic_on.then(|| mic_heard.clone()),
             mic_listen,
             rst: rst.clone(),
+            battery: headset_battery,
             log: log.clone(),
         };
         std::thread::Builder::new().name("status".into()).spawn(move || status_loop(st)).unwrap();
@@ -303,6 +317,7 @@ struct StatusSources {
     mic_heard: Option<Arc<AtomicBool>>,
     mic_listen: String,
     rst: Arc<RenderStats>,
+    battery: battery::Shared,
     log: std::path::PathBuf,
 }
 
@@ -388,6 +403,7 @@ fn status_loop(s: StatusSources) {
             }
         }
         let (mi, mo) = *s.mic_levels.lock().unwrap();
+        let battery = *s.battery.lock().unwrap();
         let v = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
@@ -399,6 +415,7 @@ fn status_loop(s: StatusSources) {
             "channels": chans,
             "mic": {"in": mi, "out": mo, "on": s.mic_heard.is_some(), "silent": mic_silent},
             "volumes": vol,
+            "battery": battery.map(battery::Battery::json),
         });
         if std::fs::write(&tmp, v.to_string()).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
