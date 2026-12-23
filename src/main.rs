@@ -48,6 +48,8 @@ fn main() {
         return;
     }
     let tap_on = std::env::args().any(|a| a == "--tap");
+    let windows_start = std::env::args().any(|a| a == autostart::FLAG);
+    autostart::upgrade();
     let cfg = match config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -100,8 +102,12 @@ fn main() {
     // mic clean-up: G733 mic -> chain -> CABLE-D Input
     let mic_info = Arc::new(Mutex::new(RenderInfo { mode: "off".into() }));
     let mic_levels = Arc::new(Mutex::new((0.0f32, 0.0f32)));
+    let mic_heard = Arc::new(AtomicBool::new(false));
+    let mic_on = cfg.mic.on && !cfg.mic.source.is_empty();
+    // the end of the cable that iRacing, Discord and co. record from
+    let mic_listen = cfg.mic.out.replace("Input", "Output");
     let mut mic_mail = None;
-    if cfg.mic.on && !cfg.mic.source.is_empty() {
+    if mic_on {
         let (mtx, mut mrx) = rtrb::RingBuffer::<live::MicUpdate>::new(4);
         let (mut rtx, rrx) = rtrb::RingBuffer::<live::MicUpdate>::new(8);
         mic_mail = Some((mtx, rrx));
@@ -121,6 +127,7 @@ fn main() {
         let mut fifo: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(20000);
         let mut tmp = vec![[0.0f32; 2]; mic::CHUNK];
         let levels = mic_levels.clone();
+        let heard = mic_heard.clone();
         let fill = Box::new(move |out: &mut [[f32; 2]]| {
             // new mic settings from the settings window; old ones go back
             if let Some(old) = mic_retiring.take() {
@@ -144,6 +151,9 @@ fn main() {
                     *v = 0.5 * (fr[0] + fr[1]);
                 }
                 chain.process(&mut x);
+                if chain.level_in > mic::SilenceWatch::FLOOR {
+                    heard.store(true, Relaxed);
+                }
                 fifo.extend(x.iter());
             }
             for fr in out.iter_mut() {
@@ -222,6 +232,13 @@ fn main() {
         popups: live.popups.clone(),
         status: vstatus.clone(),
         log_path: log.clone(),
+        restart: {
+            let (s2, l2) = (stop.clone(), log.clone());
+            Box::new(move || {
+                log_line(&l2, "update    restarting into the installed version");
+                restart_self(&s2)
+            })
+        },
     });
     {
         // live state for the settings window, four times a second
@@ -233,15 +250,18 @@ fn main() {
             vstatus: vstatus.clone(),
             cinfo: names.iter().cloned().zip(cinfo.iter().cloned()).collect(),
             mic_levels: mic_levels.clone(),
+            mic_heard: mic_on.then(|| mic_heard.clone()),
+            mic_listen,
             rst: rst.clone(),
+            log: log.clone(),
         };
         std::thread::Builder::new().name("status".into()).spawn(move || status_loop(st)).unwrap();
     }
-    if !tap_on {
+    if windows_start && !tap_on {
         let (s2, l2) = (stop.clone(), log.clone());
         std::thread::Builder::new()
             .name("updater".into())
-            .spawn(move || updater::update_thread(move |m| log_line(&l2, m), move || restart_self(&s2)))
+            .spawn(move || updater::update_at_start(move |m| log_line(&l2, m), move || restart_self(&s2)))
             .unwrap();
     }
     {
@@ -264,7 +284,7 @@ fn main() {
 fn restart_self(stop: &AtomicBool) {
     stop.store(true, Relaxed);
     std::thread::sleep(Duration::from_millis(400));
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != autostart::FLAG).collect();
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).args(args).spawn();
     }
@@ -279,7 +299,11 @@ struct StatusSources {
     vstatus: Arc<Mutex<String>>,
     cinfo: Vec<(String, Arc<Mutex<CaptureInfo>>)>,
     mic_levels: Arc<Mutex<(f32, f32)>>,
+    /// set by the mic thread when it hears anything; None when the mic is off
+    mic_heard: Option<Arc<AtomicBool>>,
+    mic_listen: String,
     rst: Arc<RenderStats>,
+    log: std::path::PathBuf,
 }
 
 /// %USERPROFILE%\simmixer_engine_status.json for the settings window: knob
@@ -292,8 +316,14 @@ fn status_loop(s: StatusSources) {
     let mut last_starves: HashMap<u32, u64> = HashMap::new();
     let mut recent_starve_until = std::time::Instant::now();
     let started = std::time::Instant::now();
+    let mut mic_watch = mic::SilenceWatch::default();
+    let mut mic_silent = false;
+    let mut mic_in_use = false;
+    let mut ticks = 0u32;
+    wasapi::com_init();
+    const TICK: Duration = Duration::from_millis(250);
     loop {
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(TICK);
         let names = s.names.lock().unwrap().clone();
         let pc = s.percents.lock().unwrap().clone();
         let mut chans = Vec::new();
@@ -339,6 +369,24 @@ fn status_loop(s: StatusSources) {
         if problem.is_none() && std::time::Instant::now() < recent_starve_until {
             problem = Some("A channel just ran short of audio (dropout)".into());
         }
+        if let Some(h) = &s.mic_heard {
+            if ticks % 8 == 0 {
+                mic_in_use = wasapi::recorded_by_others(&s.mic_listen).unwrap_or(false);
+            }
+            ticks = ticks.wrapping_add(1);
+            let silent = mic_watch.tick(h.swap(false, Relaxed), mic_in_use, TICK);
+            if silent != mic_silent {
+                mic_silent = silent;
+                log_line(&s.log, if silent {
+                    "mic       WARNING an app is using the mic but it sends no sound at all - muted, unplugged or headset off?"
+                } else {
+                    "mic       silent-mic warning cleared"
+                });
+            }
+            if problem.is_none() && silent {
+                problem = Some("Your mic is silent - check its mute button".into());
+            }
+        }
         let (mi, mo) = *s.mic_levels.lock().unwrap();
         let v = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -349,7 +397,7 @@ fn status_loop(s: StatusSources) {
             "output": mode,
             "period_ms": s.rst.period_us.load(Relaxed) as f64 / 1000.0,
             "channels": chans,
-            "mic": {"in": mi, "out": mo},
+            "mic": {"in": mi, "out": mo, "on": s.mic_heard.is_some(), "silent": mic_silent},
             "volumes": vol,
         });
         if std::fs::write(&tmp, v.to_string()).is_ok() {

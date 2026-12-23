@@ -2,9 +2,11 @@
 //! the latest release of DeanRussell40/simmixer-rs, and if it is newer than
 //! this build, download its simmixer-engine.exe, swap it in next to the
 //! running one (Windows lets a running exe be renamed) and restart into it.
-//! Never while iRacing is running. Uses Windows' own WinHTTP.
+//! Only when Windows starts the engine or from the settings window's button,
+//! and never while iRacing is running. Uses Windows' own WinHTTP.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
@@ -106,6 +108,7 @@ fn split_url(url: &str) -> Result<(String, String), String> {
     Ok((host.to_string(), format!("/{path}")))
 }
 
+#[derive(Clone)]
 pub struct Release {
     pub tag: String,
     pub asset_api_url: String,
@@ -154,10 +157,11 @@ pub fn swap_in(exe: &Path, new: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Also true when Windows won't say, so an update can't interrupt a race.
 fn iracing_running() -> bool {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return true };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut found = false;
         if Process32FirstW(snap, &mut e).is_ok() {
@@ -177,45 +181,94 @@ fn iracing_running() -> bool {
     }
 }
 
-/// Check now and every 6 hours; when a newer release is out, fetch it, wait
-/// for iRacing to be closed, swap it in and call `restart`.
-pub fn update_thread(log: impl Fn(&str) + Send + 'static, restart: impl Fn() + Send + 'static) {
-    std::thread::sleep(Duration::from_secs(20));
+/// Download `rel` and put it in place of this exe; the caller restarts the
+/// engine. Refuses while iRacing is running.
+fn install(rel: &Release) -> Result<(), String> {
+    const RACING: &str = "iRacing is running, so nothing was changed";
+    if iracing_running() {
+        return Err(RACING.into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let new = download(rel, None, &exe)?;
+    // it may have been started during the download
+    if iracing_running() {
+        let _ = std::fs::remove_file(&new);
+        return Err(RACING.into());
+    }
+    swap_in(&exe, &new)
+}
+
+/// The one automatic check, when Windows has started the engine: install a
+/// newer release and call `restart`. Retries for a few minutes only if GitHub
+/// can't be reached (the network may not be up yet).
+pub fn update_at_start(log: impl Fn(&str) + Send + 'static, restart: impl Fn() + Send + 'static) {
     let current = env!("CARGO_PKG_VERSION");
-    let mut first = true;
-    loop {
+    for wait in [20, 60, 60, 60] {
+        std::thread::sleep(Duration::from_secs(wait));
         match latest_release(None) {
             Ok(rel) if version_newer(&rel.tag, current) => {
-                log(&format!("update    {} is out (running {current}), downloading", rel.tag));
-                match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| download(&rel, None, &exe).map(|n| (exe, n))) {
-                    Ok((exe, new)) => {
-                        while iracing_running() {
-                            std::thread::sleep(Duration::from_secs(30));
-                        }
-                        match swap_in(&exe, &new) {
-                            Ok(()) => {
-                                log(&format!("update    installed {}, restarting (previous kept as .old.exe)", rel.tag));
-                                restart();
-                                return;
-                            }
-                            Err(e) => log(&format!("update    could not install: {e}")),
-                        }
+                log(&format!("update    {} is out (running {current}), installing", rel.tag));
+                match install(&rel) {
+                    Ok(()) => {
+                        log(&format!("update    installed {}, restarting (previous kept as .old.exe)", rel.tag));
+                        restart();
                     }
-                    Err(e) => log(&format!("update    download failed: {e}")),
+                    Err(e) => log(&format!("update    not installed: {e}")),
                 }
+                return;
             }
             Ok(rel) => {
-                if first {
-                    log(&format!("update    up to date ({current}; latest release {})", rel.tag));
-                }
+                log(&format!("update    up to date ({current}; latest release {})", rel.tag));
+                return;
             }
             Err(e) => log(&format!("update    check failed: {e}")),
         }
-        first = false;
-        std::thread::sleep(Duration::from_secs(6 * 3600));
     }
 }
 
+/// Where the settings window's "Check for updates" has got to.
+pub enum Progress {
+    Idle,
+    Working(&'static str),
+    UpToDate,
+    Found(Release),
+    Failed(String),
+    /// done; the message to show
+    Installed(String),
+}
+
+pub fn check_from_settings(p: Arc<Mutex<Progress>>) {
+    *p.lock().unwrap() = Progress::Working("Checking...");
+    std::thread::spawn(move || {
+        let r = match latest_release(None) {
+            Ok(rel) if version_newer(&rel.tag, env!("CARGO_PKG_VERSION")) => Progress::Found(rel),
+            Ok(_) => Progress::UpToDate,
+            Err(e) => Progress::Failed(format!("Could not check: {e}")),
+        };
+        *p.lock().unwrap() = r;
+    });
+}
+
+pub fn install_from_settings(rel: Release, p: Arc<Mutex<Progress>>, log: impl Fn(&str) + Send + 'static) {
+    *p.lock().unwrap() = Progress::Working("Installing...");
+    std::thread::spawn(move || {
+        let r = match install(&rel) {
+            Ok(()) => {
+                log(&format!("update    installed {} from the settings window (previous kept as .old.exe)", rel.tag));
+                if crate::ui::ask_engine_to_restart() {
+                    Progress::Installed(format!("{} is installed. Close and reopen this window to see it.", rel.tag))
+                } else {
+                    Progress::Installed(format!("{} is installed and will run the next time SimMixer starts.", rel.tag))
+                }
+            }
+            Err(e) => {
+                log(&format!("update    not installed: {e}"));
+                Progress::Failed(format!("Not installed: {e}"))
+            }
+        };
+        *p.lock().unwrap() = r;
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::version_newer;

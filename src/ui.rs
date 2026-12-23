@@ -19,6 +19,8 @@ pub struct UiState {
     pub popups: Arc<std::sync::atomic::AtomicBool>,
     pub status: Arc<Mutex<String>>,
     pub log_path: std::path::PathBuf,
+    /// restart the engine (into a just-installed update)
+    pub restart: Box<dyn Fn() + Send + Sync>,
 }
 
 static STATE: OnceLock<Arc<UiState>> = OnceLock::new();
@@ -36,10 +38,22 @@ pub fn request_quit() {
         std::process::exit(0);
     }
 }
+
+/// From the settings window (another process): have the running engine
+/// restart itself. False if there is no engine to ask.
+pub fn ask_engine_to_restart() -> bool {
+    unsafe {
+        FindWindowExW(HWND_MESSAGE, None, w!("SimMixerEngineTray"), None)
+            .and_then(|h| PostMessageW(h, WM_RESTART, WPARAM(0), LPARAM(0)))
+            .is_ok()
+    }
+}
+
 static mut POPUP: HWND = HWND(std::ptr::null_mut());
 static mut SHOWN: Option<(u32, i32, Instant)> = None;
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_RESTART: u32 = WM_APP + 2;
 const ID_LOG: usize = 10;
 const ID_JSON: usize = 11;
 const ID_QUIT: usize = 12;
@@ -168,6 +182,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
                 let _ = DestroyMenu(menu);
             }
+            LRESULT(0)
+        }
+        WM_RESTART => {
+            (STATE.get().unwrap().restart)();
             LRESULT(0)
         }
         WM_COMMAND => {

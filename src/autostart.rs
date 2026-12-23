@@ -5,6 +5,12 @@ use windows::Win32::System::Registry::*;
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "SimMixer";
+/// On the Run key's command only: tells the engine that Windows started it.
+pub const FLAG: &str = "--windows-start";
+
+fn command(exe: &std::path::Path) -> String {
+    format!("\"{}\" {FLAG}", exe.display())
+}
 
 fn open(write: bool) -> Option<HKEY> {
     let mut k = HKEY::default();
@@ -30,12 +36,20 @@ pub fn enabled() -> bool {
     current().is_some()
 }
 
+/// Versions up to 0.2.6 stored the command without FLAG; add it.
+pub fn upgrade() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if current().is_some_and(|c| c.eq_ignore_ascii_case(&format!("\"{}\"", exe.display()))) {
+        let _ = set(true);
+    }
+}
+
 pub fn set(on: bool) -> Result<(), String> {
     let k = open(true).ok_or("can't open the Run key")?;
     let r = unsafe {
         if on {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = format!("\"{}\"", exe.display());
+            let cmd = command(&exe);
             let w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
             RegSetValueExW(k, &HSTRING::from(NAME), 0, REG_SZ, Some(bytes)).ok().map_err(|e| e.to_string())

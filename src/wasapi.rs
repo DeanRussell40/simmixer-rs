@@ -137,6 +137,23 @@ pub fn list_devices(render: bool) -> Vec<String> {
     r.unwrap_or_default()
 }
 
+/// Whether another app is recording from this endpoint right now.
+pub fn recorded_by_others(name: &str) -> windows::core::Result<bool> {
+    unsafe {
+        let (d, _) = find_device(name, false)?;
+        let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None)?;
+        let e = m.GetSessionEnumerator()?;
+        for i in 0..e.GetCount()? {
+            let s = e.GetSession(i)?;
+            let pid = s.cast::<IAudioSessionControl2>()?.GetProcessId().unwrap_or(0);
+            if s.GetState()? == AudioSessionStateActive && pid != std::process::id() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SampleKind {
     F32,
