@@ -1,15 +1,17 @@
-//! The black and red race livery behind the settings window, and the glass
-//! panels that sit on it.
+//! The picture behind the settings window, and the frosted glass panels that
+//! sit on it.
 //!
-//! The backdrop is drawn once on the CPU for the current window size (and
-//! again when a resize settles), then kept as two small textures: one sharp,
-//! one blurred. A glass panel is a mesh that shows the blurred one, bends the
-//! sharp one around its rim like the edge of a lens, and adds a lit edge.
-//! There is no shader and no per-frame blur, so a panel costs a few hundred
-//! triangles, and nothing at all once the window is closed.
+//! The picture is `SimMixer\\background.jpg` (or .png) in the user's folder. It
+//! stays on the PC and is never part of this repository or the .exe; without
+//! one the backdrop is plain dark bodywork. It is scaled and blurred once for
+//! the current window size (and again when a resize settles), then kept as
+//! two textures: one sharp, one blurred. A panel is a mesh that shows the
+//! blurred one, bends the sharp one around its rim like the edge of a lens,
+//! and adds haze, grain and a lit edge. There is no shader and no per-frame
+//! blur, and nothing runs once the window is closed.
 
 use eframe::egui::{self, epaint, Color32, Pos2, Rect, Shape, TextureHandle, Vec2};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The #40 logo as distance fields (R: white numerals, G: red numerals,
@@ -17,10 +19,6 @@ use std::time::{Duration, Instant};
 const LOGO_W: usize = 360;
 const LOGO_H: usize = 310;
 const EDGE_SCALE: f32 = 12.0;
-/// The numerals' part of the logo: left, top, width, height.
-const NUMERALS: [f32; 4] = [47.0, 10.0, 303.0, 222.0];
-
-const RED: [f32; 3] = [216.0, 16.0, 16.0];
 
 fn logo_field() -> &'static [u8] {
     static F: OnceLock<Vec<u8>> = OnceLock::new();
@@ -55,48 +53,74 @@ fn bump(x: f32, centre: f32, half_width: f32) -> f32 {
     (-d * d).exp()
 }
 
-/// Black bodywork under garage strip lights, with the #40 across it.
-fn paint_backdrop(w: usize, h: usize) -> Vec<[u8; 3]> {
+/// The user's own picture, if there is one.
+fn load_picture() -> Option<image::RgbImage> {
+    let dir = crate::config::home().join("SimMixer");
+    ["background.jpg", "background.jpeg", "background.png"].iter().map(|n| dir.join(n)).filter(|p| p.exists()).find_map(|p| Some(image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.decode().ok()?.to_rgb8()))
+}
+
+/// Where the picture goes: it fills the width and the top part of the window,
+/// set high so its subject clears the panels, and fades to black below.
+/// Returns scale, left and top.
+fn place(w: f32, h: f32, pw: f32, ph: f32) -> (f32, f32, f32) {
+    const RAISE: f32 = 0.13; // share of the picture cut off the top
+    const FILL: f32 = 0.80; // share of the window's height it must cover
+    let scale = (w / pw).max(h * FILL / (ph * (1.0 - RAISE)));
+    (scale, (w - pw * scale) * 0.5, -ph * scale * RAISE)
+}
+
+fn paint_backdrop(w: usize, h: usize, picture: Option<&image::RgbImage>) -> Vec<[u8; 3]> {
     let (wf, hf) = (w as f32, h as f32);
-    // numerals: most of the window's height, centred, running off both sides
-    // of a narrow window
-    let scale = (hf * 0.80 / NUMERALS[3]).max(wf * 0.86 / NUMERALS[2]);
-    let ox = wf * 0.50 - (NUMERALS[0] + NUMERALS[2] * 0.5) * scale;
-    let oy = hf * 0.49 - (NUMERALS[1] + NUMERALS[3] * 0.5) * scale;
+    let fitted = picture.map(|p| {
+        let (scale, left, top) = place(wf, hf, p.width() as f32, p.height() as f32);
+        let size = |k: u32| ((k as f32 * scale).ceil() as u32).max(1);
+        // Triangle averages every source pixel when scaling down, so thin
+        // lines don't shimmer or break up
+        (image::imageops::resize(p, size(p.width()), size(p.height()), image::imageops::FilterType::Triangle), left as i64, top as i64)
+    });
     let mut out = Vec::with_capacity(w * h);
     let mut noise: u32 = 0x9e37_79b9;
     for y in 0..h {
         let v = y as f32 / hf;
         for x in 0..w {
-            // `lean` follows the slope of the numerals
-            let lean = (x as f32 + (y as f32 - hf * 0.5) * 0.16) / hf;
-            let u = x as f32 / wf;
-            let strip = bump(v + u * 0.16, 0.17, 0.035) + 0.55 * bump(v + u * 0.16, 0.30, 0.016);
-            let shade = 1.0 - 0.55 * v;
-            let mut c = [9.0 + 13.0 * shade, 9.0 + 13.0 * shade, 10.0 + 14.0 * shade];
-            c = mix(c, [120.0, 122.0, 128.0], strip * 0.34);
-            // two pinstripes running with the numerals
-            for (at, half) in [(0.055, 0.020), (0.100, 0.006)] {
-                let d = (half - (lean - at).abs()) * hf;
-                c = mix(c, RED, (d + 0.5).clamp(0.0, 1.0) * (0.35 + 0.6 * v));
-            }
-            let l = logo_at((x as f32 - ox) / scale, (y as f32 - oy) / scale);
-            let cover = |d: f32| (d * scale + 0.5).clamp(0.0, 1.0);
-            let lit = 1.05 - 0.45 * v + 0.5 * strip;
-            c = mix(c, RED.map(|k| k * lit + 26.0 * strip), cover(l[1]));
-            // dark gap, then the front numerals in graphite
-            c = mix(c, [7.0, 7.0, 8.0], cover(l[0] + 4.5));
-            let g = 60.0 - 26.0 * v + 95.0 * strip;
-            c = mix(c, [g, g, g * 1.04], cover(l[0]));
+            let c = if let Some((p, left, top)) = &fitted {
+                let (px, py) = ((x as i64 - left).clamp(0, p.width() as i64 - 1), y as i64 - top);
+                let end = p.height() as f32;
+                let fade = ((end - py as f32) / (end * 0.22)).clamp(0.0, 1.0);
+                let q = p.get_pixel(px as u32, py.clamp(0, p.height() as i64 - 1) as u32).0;
+                std::array::from_fn(|i| 7.0 + (q[i] as f32 - 7.0) * fade * fade * (3.0 - 2.0 * fade))
+            } else {
+                let sweep = v + x as f32 / wf * 0.16;
+                let strip = bump(sweep, 0.17, 0.035) + 0.55 * bump(sweep, 0.30, 0.016);
+                let base = 9.0 + 13.0 * (1.0 - 0.55 * v);
+                mix([base, base, base + 1.0], [120.0, 122.0, 128.0], strip * 0.34)
+            };
             // a little noise keeps the dark gradients from banding
             noise ^= noise << 13;
             noise ^= noise >> 17;
             noise ^= noise << 5;
             let n = (noise & 0xff) as f32 / 255.0;
-            out.push(c.map(|k| (k + n).clamp(0.0, 255.0) as u8));
+            out.push(c.map(|k: f32| (k + n).clamp(0.0, 255.0) as u8));
         }
     }
     out
+}
+
+/// Fine grain for the frosting, tiled across the panels.
+const GRAIN: usize = 128;
+
+fn paint_grain() -> egui::ColorImage {
+    let mut n: u32 = 0x1234_5679;
+    let px = (0..GRAIN * GRAIN)
+        .map(|_| {
+            n ^= n << 13;
+            n ^= n >> 17;
+            n ^= n << 5;
+            let a = ((n >> 8) % 15) as u8;
+            Color32::from_rgba_premultiplied(a, a, a, 0)
+        })
+        .collect();
+    egui::ColorImage::new([GRAIN, GRAIN], px)
 }
 
 /// Quarter-size copy, blurred.
@@ -177,6 +201,8 @@ struct Livery {
     sharp: TextureHandle,
     soft: TextureHandle,
     logo: TextureHandle,
+    grain: TextureHandle,
+    picture: Option<Arc<image::RgbImage>>,
     size: [usize; 2],
     resized: Option<([usize; 2], Instant)>,
 }
@@ -198,7 +224,7 @@ pub fn backdrop(ui: &egui::Ui) {
     let ctx = ui.ctx();
     let r = ctx.content_rect();
     let ppp = ctx.pixels_per_point();
-    let cap = (2048.0 / (r.width().max(r.height()) * ppp).max(1.0)).min(1.0);
+    let cap = (2560.0 / (r.width().max(r.height()) * ppp).max(1.0)).min(1.0);
     let want = [r.width(), r.height()].map(|k| ((k * ppp * cap) as usize).max(16));
     let old = livery(ctx);
     let mut now = old.clone();
@@ -219,13 +245,19 @@ pub fn backdrop(ui: &egui::Ui) {
     };
     if redraw {
         let [w, h] = want;
-        let px = paint_backdrop(w, h);
-        let blur = (6.0 * ppp * cap / 4.0).round().max(1.0) as usize;
+        let picture = match &old {
+            Some(l) => l.picture.clone(),
+            None => load_picture().map(Arc::new),
+        };
+        let px = paint_backdrop(w, h, picture.as_deref());
+        let blur = (11.0 * ppp * cap / 4.0).round().max(1.0) as usize;
         let (sp, sw, sh) = soften(&px, w, h, blur);
         let o = egui::TextureOptions::LINEAR;
         now = Some(Livery {
             sharp: ctx.load_texture("livery", image(&px, w, h), o),
             soft: ctx.load_texture("livery-soft", image(&sp, sw, sh), o),
+            grain: old.as_ref().map(|l| l.grain.clone()).unwrap_or_else(|| ctx.load_texture("grain", paint_grain(), egui::TextureOptions::LINEAR_REPEAT)),
+            picture,
             logo: old.map(|l| l.logo).unwrap_or_else(|| ctx.load_texture("logo", paint_logo((LOGO_SHOWN * ppp) as usize), o)),
             size: want,
             resized: None,
@@ -236,7 +268,7 @@ pub fn backdrop(ui: &egui::Ui) {
     ctx.data_mut(|d| d.insert_temp(key(), l));
 }
 
-const LOGO_SHOWN: f32 = 58.0;
+const LOGO_SHOWN: f32 = 50.0;
 
 /// The #40 and car, for the title row.
 pub fn logo(ui: &mut egui::Ui) {
@@ -280,7 +312,10 @@ fn glow(a: f32) -> Color32 {
     Color32::from_rgba_premultiplied(a, a, a, 0)
 }
 
-/// One sheet of glass.
+/// How much of the picture's light the frosting lets through, of 255.
+const HOLD: u8 = 84;
+
+/// One sheet of frosted glass.
 pub fn sheet(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
     let Some(l) = livery(ctx) else { return Shape::Noop };
     let screen = ctx.content_rect();
@@ -308,24 +343,31 @@ pub fn sheet(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
         }
         m
     };
-    let mut body = ringed(l.soft.id(), &|_| Color32::from_gray(112));
+    let mut body = ringed(l.soft.id(), &|_| Color32::from_gray(HOLD));
     let last = depths.len() as u32 * n;
     let centre = body.vertices.len() as u32;
-    body.vertices.push(epaint::Vertex { pos: rect.center(), uv: uv(rect.center()), color: Color32::from_gray(112) });
+    body.vertices.push(epaint::Vertex { pos: rect.center(), uv: uv(rect.center()), color: Color32::from_gray(HOLD) });
     for i in 0..n {
         body.add_triangle(last + i, last + (i + 1) % n, centre);
     }
-    let rim = ringed(l.sharp.id(), &|d| Color32::WHITE.gamma_multiply((1.0 - d / bezel).powi(2) * 0.9));
+    let rim = ringed(l.sharp.id(), &|d| Color32::WHITE.gamma_multiply((1.0 - d / bezel).powi(2) * 0.6));
 
     // light: a faint sheen from above and a bright line along the lit edge
     let mut light = egui::Mesh::default();
     let ring = contour(rect, radius, 0.0);
     for (p, _) in &ring {
-        light.colored_vertex(*p, glow(0.085 - 0.055 * (p.y - rect.top()) / rect.height().max(1.0)));
+        light.colored_vertex(*p, glow(0.125 - 0.050 * (p.y - rect.top()) / rect.height().max(1.0)));
     }
-    light.colored_vertex(rect.center(), glow(0.055));
+    light.colored_vertex(rect.center(), glow(0.100));
     for i in 0..n {
         light.add_triangle(i, (i + 1) % n, n);
+    }
+    let mut grain = light.clone();
+    grain.texture_id = l.grain.id();
+    let tile = GRAIN as f32 / ctx.pixels_per_point();
+    for v in &mut grain.vertices {
+        v.uv = egui::pos2(v.pos.x / tile, v.pos.y / tile);
+        v.color = Color32::WHITE;
     }
     let first = light.vertices.len() as u32;
     let sun = egui::vec2(-0.45, -0.89);
@@ -342,7 +384,7 @@ pub fn sheet(ctx: &egui::Context, rect: Rect, radius: f32) -> Shape {
         join(&mut light, first + k * n, first + (k + 1) * n, n);
     }
     let shadow = egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(120) };
-    Shape::Vec(vec![shadow.as_shape(rect, egui::CornerRadius::same(radius as u8)).into(), Shape::mesh(body), Shape::mesh(rim), Shape::mesh(light)])
+    Shape::Vec(vec![shadow.as_shape(rect, egui::CornerRadius::same(radius as u8)).into(), Shape::mesh(body), Shape::mesh(rim), Shape::mesh(grain), Shape::mesh(light)])
 }
 
 #[cfg(test)]
@@ -355,6 +397,15 @@ mod tests {
         assert!(logo_at(127.0, 198.0)[0] > 0.0);
         assert!(logo_at(122.0, 272.0)[2] > 0.0);
         assert!(logo_at(5.0, 5.0).iter().all(|d| *d < 0.0));
+    }
+
+    #[test]
+    fn picture_covers_the_top_of_any_window() {
+        for (w, h) in [(620.0, 520.0), (1240.0, 780.0), (3840.0, 2160.0), (700.0, 1400.0)] {
+            let (s, left, top) = place(w, h, 2688.0, 1512.0);
+            assert!(left <= 0.0 && left + 2688.0 * s >= w - 0.01);
+            assert!(top <= 0.0 && top + 1512.0 * s >= h * 0.79);
+        }
     }
 
     #[test]

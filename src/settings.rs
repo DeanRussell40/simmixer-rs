@@ -1,5 +1,5 @@
 //! Settings window (`simmixer-engine.exe --settings`), in black and red
-//! after Dean's #40 logo, with glass panels (see glass.rs).
+//! with frosted glass panels over the user's own picture (see glass.rs).
 //! Edits simmixer.json in place, keeping every field it doesn't know about,
 //! and saves 150 ms after a change; the running engine applies EQ/boost/mic
 //! changes live and restarts itself only when devices change. Live levels
@@ -75,6 +75,8 @@ pub struct SettingsApp {
     status_fresh: bool,
     status_read: Instant,
     update: Arc<Mutex<Progress>>,
+    /// height of the one-row mixer, measured on the last frame
+    mixer_row: f32,
 }
 
 fn json_path() -> std::path::PathBuf {
@@ -108,6 +110,7 @@ impl SettingsApp {
             status_fresh: false,
             status_read: Instant::now() - Duration::from_secs(10),
             update: Arc::new(Mutex::new(Progress::Idle)),
+            mixer_row: 250.0,
         };
         if let Ok(t) = std::env::var("SIMMIXER_SETTINGS_TAB") {
             app.tab = t.parse().unwrap_or(0).min(TABS.len() - 1);
@@ -410,7 +413,7 @@ fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64
     ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = 150.0;
         ui.visuals_mut().slider_trailing_fill = false;
-        let band = ((ui.available_width() + 10.0) / 10.0 - 10.0).clamp(40.0, 72.0);
+        let band = ((ui.available_width() + 10.0) / 10.0 - 10.0).clamp(40.0, 106.0);
         for (i, g) in gains.iter_mut().enumerate() {
             ui.vertical(|ui| {
                 ui.set_width(band);
@@ -456,9 +459,14 @@ impl eframe::App for SettingsApp {
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 6 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    crate::glass::logo(ui);
-                    ui.add_space(4.0);
-                    ui.label(title("SimMixer", 38.0));
+                    // darker than the panels, so the logo's red stands clear
+                    glass(ui, 24.0, 0, |ui| {
+                        egui::Frame::new().fill(Color32::from_black_alpha(150)).corner_radius(24).inner_margin(egui::Margin { left: 16, right: 22, top: 6, bottom: 6 }).show(ui, |ui| {
+                            crate::glass::logo(ui);
+                            ui.add_space(2.0);
+                            ui.label(title("SimMixer", 34.0));
+                        });
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (ok, text) = if !self.status_fresh {
                             (false, "Engine not running".to_string())
@@ -512,7 +520,16 @@ impl SettingsApp {
     fn mixer_tab(&mut self, ui: &mut egui::Ui) {
         let t = th();
         let chans = self.channels();
-        let cols = if ui.available_width() > 640.0 { 2 } else { 1 };
+        // one row along the bottom when there is room, clear of the picture
+        let cols = match ui.available_width() {
+            w if w > 940.0 => 4,
+            w if w > 540.0 => 2,
+            _ => 1,
+        };
+        if cols == 4 {
+            ui.add_space((ui.clip_rect().bottom() - ui.cursor().top() - self.mixer_row).max(0.0));
+        }
+        let top = ui.cursor().top();
         for row in chans.chunks(cols) {
             let sts: Vec<Value> = row.iter().map(|c| self.chan_status(c.0).cloned().unwrap_or(Value::Null)).collect();
             ui.columns(cols, |cs| {
@@ -534,12 +551,16 @@ impl SettingsApp {
                             meter(ui, st["level_db"].as_f64().unwrap_or(-60.0));
                             ui.add_space(4.0);
                             ui.label(RichText::new(format!("EQ  {preset}")).size(14.0).color(t.soft));
-                            ui.label(RichText::new(source.trim_end_matches(" (VB-Audio Virtual").trim_end_matches(" (VB-Audio Cable")).size(14.0).color(t.soft));
+                            ui.label(RichText::new(source.split(" (").next().unwrap_or("")).size(14.0).color(t.soft));
                         });
                     }
                 }
             });
-            ui.add_space(14.0);
+            if cols == 4 {
+                self.mixer_row = ui.cursor().top() - top + 6.0;
+            } else {
+                ui.add_space(14.0);
+            }
         }
     }
 
@@ -838,7 +859,7 @@ pub fn run() {
     }
     let mut vp = egui::ViewportBuilder::default()
         .with_title("SimMixer settings")
-        .with_inner_size([900.0, 800.0])
+        .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([620.0, 520.0]);
     if let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/mark256.png")) {
         vp = vp.with_icon(i);
