@@ -415,6 +415,47 @@ fn status_pill(ui: &mut egui::Ui, ok: bool, text: &str) {
     }
 }
 
+/// At or below this the headset's battery is shown in amber.
+const BATTERY_LOW: u64 = 15;
+
+/// A small battery and its figure, on the same glass as the status pill.
+/// Nothing at all unless the headset is on and has answered.
+fn battery_pill(ui: &mut egui::Ui, b: &Value) {
+    let t = th();
+    let level = b["percent"].as_u64();
+    let (text, hint) = match (b["state"].as_str(), level) {
+        (Some("level"), Some(p)) => (format!("{p}%"), "Headset battery, estimated from its voltage"),
+        (Some("charging"), _) => ("Charging".to_string(), "The headset is on its charging cable"),
+        _ => return,
+    };
+    let c = if level.is_some_and(|p| p <= BATTERY_LOW) { t.warn } else { t.ink };
+    let r = ui.scope(|ui| {
+        glass(ui, 24.0, egui::Margin::symmetric(14, 8), |ui| {
+            ui.horizontal(|ui| {
+                // right to left, like the rest of the title row
+                ui.label(RichText::new(text).size(15.0).color(c));
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(25.0, 18.0), egui::Sense::hover());
+                let p = ui.painter();
+                let case = egui::Rect::from_min_size(rect.left_center() - egui::vec2(0.0, 6.0), egui::vec2(22.0, 12.0));
+                p.rect_stroke(case, 3.0, Stroke::new(1.5, c), egui::StrokeKind::Inside);
+                p.rect_filled(egui::Rect::from_center_size(case.right_center() + egui::vec2(1.5, 0.0), egui::vec2(2.0, 5.0)), 1.0, c);
+                if let Some(pct) = level {
+                    let mut fill = case.shrink(3.0);
+                    fill.set_width((fill.width() * pct as f32 / 100.0).max(1.5));
+                    p.rect_filled(fill, 1.0, c);
+                } else {
+                    let m = case.center();
+                    let bolt = [(1.5, -4.5), (-3.0, 0.8), (-0.3, 0.8), (-1.5, 4.5), (3.0, -0.8), (0.3, -0.8)];
+                    for tri in [[0, 1, 2], [3, 4, 5]] {
+                        p.add(Shape::convex_polygon(tri.iter().map(|i| m + egui::vec2(bolt[*i].0, bolt[*i].1)).collect(), c, Stroke::NONE));
+                    }
+                }
+            });
+        });
+    });
+    r.response.on_hover_text(hint);
+}
+
 /// A row of shift lights: white up to -12 dB, amber above it.
 fn meter(ui: &mut egui::Ui, level_db: f64) {
     let t = th();
@@ -540,6 +581,10 @@ impl eframe::App for SettingsApp {
                             (self.status["ok"].as_bool().unwrap_or(false), self.status["status"].as_str().unwrap_or("").to_string())
                         };
                         status_pill(ui, ok, &text);
+                        // a long fault in a narrow window needs the room more
+                        if self.status_fresh && ui.available_width() > 130.0 {
+                            battery_pill(ui, &self.status["battery"]);
+                        }
                         if !self.saved_msg.is_empty() {
                             ui.label(RichText::new(&self.saved_msg).size(14.0).color(t.soft));
                         }
@@ -808,6 +853,11 @@ impl SettingsApp {
                     root["popups"] = json!(pop);
                     changed = true;
                 }
+                let mut bat = root["battery"].as_bool().unwrap_or(true);
+                if ui.checkbox(&mut bat, "Show the battery level (G733)").changed() {
+                    root["battery"] = json!(bat);
+                    changed = true;
+                }
                 let mut auto = crate::autostart::enabled();
                 if ui.checkbox(&mut auto, "Start SimMixer with Windows").changed() {
                     let _ = crate::autostart::set(auto);
@@ -911,6 +961,12 @@ impl SettingsApp {
             row(ui, "Playing through", self.root["speakers"].as_str().unwrap_or("").to_string());
             row(ui, "Connection", plain_output(s["output"].as_str().unwrap_or(""), s["period_ms"].as_f64().unwrap_or(0.0)));
             row(ui, "Windows volume", plain_volumes(s["volumes"].as_str().unwrap_or("")));
+            match (s["battery"]["state"].as_str(), s["battery"]["percent"].as_u64()) {
+                (Some("level"), Some(p)) => row(ui, "Headset battery", format!("About {p}%")),
+                (Some("charging"), _) => row(ui, "Headset battery", "Charging".into()),
+                (Some("off"), _) => row(ui, "Headset battery", "Headset is off".into()),
+                _ => {}
+            }
             let told = s["status"].as_str().unwrap_or("").starts_with(WRONG_OUTPUT) || s["mic"]["silent"].as_bool().unwrap_or(false);
             if !s["ok"].as_bool().unwrap_or(true) && !told {
                 row(ui, "Problem", s["status"].as_str().unwrap_or("").to_string());

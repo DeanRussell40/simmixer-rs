@@ -2,6 +2,7 @@
 //! popup that shows a knob's level while it turns. Plain Win32 + GDI on the
 //! main thread; the audio never waits on any of this.
 
+use crate::battery::Battery;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -18,6 +19,7 @@ pub struct UiState {
     pub last_change: Arc<Mutex<Option<(u32, Instant)>>>,
     pub popups: Arc<std::sync::atomic::AtomicBool>,
     pub status: Arc<Mutex<String>>,
+    pub battery: crate::battery::Shared,
     pub log_path: std::path::PathBuf,
     /// restart the engine (into a just-installed update)
     pub restart: Box<dyn Fn() + Send + Sync>,
@@ -102,7 +104,12 @@ fn tray_tip(st: &UiState) -> String {
             None => format!("{} -", names[k]),
         })
         .collect();
-    let mut s = format!("SimMixer engine\n{}", parts.join(", "));
+    let headset = match *st.battery.lock().unwrap() {
+        Some(Battery::Level(p)) => format!("\nHeadset battery {p}%"),
+        Some(Battery::Charging) => "\nHeadset charging".into(),
+        _ => String::new(),
+    };
+    let mut s = format!("SimMixer engine{headset}\n{}", parts.join(", "));
     s.truncate(127);
     s
 }
