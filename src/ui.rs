@@ -46,12 +46,12 @@ const ID_QUIT: usize = 12;
 const ID_SETTINGS: usize = 13;
 const POP_W: i32 = 280;
 const POP_H: i32 = 78;
-// Jarvis glass-and-sky colours (COLORREF is 0x00BBGGRR)
-const RED: COLORREF = COLORREF(0x00D6_8F3D); // level bar: sky accent #3d8fd6
-const BG: COLORREF = COLORREF(0x00FB_F8F4); // frosted white #f4f8fb
-const WHITE: COLORREF = COLORREF(0x0036_2B1D); // text: ink #1d2b36
-const DIM: COLORREF = COLORREF(0x007E_6F5D); // soft #5d6f7e
-const TRACK: COLORREF = COLORREF(0x00E0_D6C9); // line #c9d6e0
+// Black and red, as in settings.rs (COLORREF is 0x00BBGGRR)
+const RED: COLORREF = COLORREF(0x0010_10D8); // level bar #d81010
+const BG: COLORREF = COLORREF(0x0016_1414); // near black #141416
+const WHITE: COLORREF = COLORREF(0x00F7_F6F6); // text #f6f6f7
+const DIM: COLORREF = COLORREF(0x00D6_D0D0); // soft #d0d0d6
+const TRACK: COLORREF = COLORREF(0x003C_3838); // empty bar #38383c
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -117,7 +117,7 @@ unsafe fn paint_popup(hwnd: HWND) {
         let mut t: Vec<u16> = name.encode_utf16().collect();
         let mut r = RECT { left: 16, top: 10, right: POP_W - 70, bottom: 36 };
         DrawTextW(hdc, &mut t, &mut r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SetTextColor(hdc, if pct == 0 { DIM } else { RED });
+        SetTextColor(hdc, if pct == 0 { DIM } else { WHITE });
         let mut p: Vec<u16> = format!("{pct}%").encode_utf16().collect();
         let mut r2 = RECT { left: POP_W - 80, top: 10, right: POP_W - 16, bottom: 36 };
         DrawTextW(hdc, &mut p, &mut r2, DT_RIGHT | DT_SINGLELINE);

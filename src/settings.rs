@@ -1,94 +1,43 @@
-//! Settings window (`simmixer-engine.exe --settings`), in Dean's Jarvis
-//! "glass and sky" look (docs/theme-glass-sky.md on the theme-spec branch).
+//! Settings window (`simmixer-engine.exe --settings`), in black and red
+//! after Dean's #40 logo, with glass panels (see glass.rs).
 //! Edits simmixer.json in place, keeping every field it doesn't know about,
 //! and saves 150 ms after a change; the running engine applies EQ/boost/mic
 //! changes live and restarts itself only when devices change. Live levels
 //! and status come from simmixer_engine_status.json, written by the engine.
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Shape, Stroke};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 // ---- theme ---------------------------------------------------------------
-pub struct Theme {
-    pub night: bool,
-    pub sky: [Color32; 3],
-    pub glass: Color32,
-    pub glass_edge: Color32,
-    pub field: Color32,
-    pub ink: Color32,
-    pub soft: Color32,
-    pub line: Color32,
-    pub accent: Color32,
-    pub pill: Color32,
-    pub pill_ink: Color32,
-    pub good: Color32,
-    pub warn: Color32,
-    pub brand: Color32,
-    pub hills: [Color32; 3],
+/// Red is the brand and means "selected"; it never means trouble. Faults and
+/// loud levels are amber.
+struct Theme {
+    ink: Color32,
+    soft: Color32,
+    line: Color32,
+    field: Color32,
+    menu: Color32,
+    accent: Color32,
+    good: Color32,
+    warn: Color32,
+    warn_ink: Color32,
 }
 
-const fn white_a(a: u8) -> Color32 {
-    Color32::from_rgba_premultiplied(a, a, a, a)
-}
-
-const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    // premultiply at compile time
-    Color32::from_rgba_premultiplied(
-        ((r as u16 * a as u16) / 255) as u8,
-        ((g as u16 * a as u16) / 255) as u8,
-        ((b as u16 * a as u16) / 255) as u8,
-        a,
-    )
-}
-
-const DAY: Theme = Theme {
-    night: false,
-    sky: [Color32::from_rgb(0x5a, 0xa7, 0xe6), Color32::from_rgb(0xa9, 0xd4, 0xf5), Color32::from_rgb(0xe9, 0xf4, 0xfb)],
-    glass: white_a(107),      // rgba(255,255,255,.42)
-    glass_edge: white_a(153), // rgba(255,255,255,.6)
-    field: white_a(170),
-    ink: Color32::from_rgb(0x1d, 0x2b, 0x36),
-    soft: Color32::from_rgb(0x5d, 0x6f, 0x7e),
-    line: rgba(29, 43, 54, 38), // rgba(29,43,54,.15)
-    accent: Color32::from_rgb(0x1f, 0x7f, 0x9f),
-    pill: Color32::from_rgb(0x1d, 0x2b, 0x36),
-    pill_ink: Color32::WHITE,
-    good: Color32::from_rgb(0x2f, 0xa6, 0x6a),
-    warn: Color32::from_rgb(0xf5, 0xb2, 0x3c),
-    brand: Color32::from_rgb(216, 16, 16),
-    hills: [Color32::from_rgb(0x8f, 0xb3, 0xc9), Color32::from_rgb(0x6f, 0x9a, 0x86), Color32::from_rgb(0x5c, 0x8a, 0x6c)],
+const THEME: Theme = Theme {
+    ink: Color32::from_rgb(0xf6, 0xf6, 0xf7),
+    soft: Color32::from_rgb(0xd0, 0xd0, 0xd6),
+    line: Color32::from_rgba_premultiplied(34, 34, 34, 34),
+    field: Color32::from_rgba_premultiplied(8, 8, 9, 150),
+    menu: Color32::from_rgb(0x1b, 0x1b, 0x1d),
+    accent: Color32::from_rgb(0xd8, 0x10, 0x10),
+    good: Color32::from_rgb(0x5f, 0xe0, 0x9a),
+    warn: Color32::from_rgb(0xff, 0xb8, 0x1c),
+    warn_ink: Color32::from_rgb(0x24, 0x18, 0x00),
 };
-
-const NIGHT: Theme = Theme {
-    night: true,
-    sky: [Color32::from_rgb(0x0b, 0x16, 0x33), Color32::from_rgb(0x1c, 0x31, 0x5c), Color32::from_rgb(0x35, 0x4f, 0x7c)],
-    glass: rgba(20, 30, 55, 107), // rgba(20,30,55,.42)
-    glass_edge: white_a(36),      // rgba(255,255,255,.14)
-    field: rgba(20, 30, 55, 170),
-    ink: Color32::from_rgb(0xee, 0xf4, 0xfb),
-    soft: Color32::from_rgb(0xa9, 0xbb, 0xd0),
-    line: white_a(38),
-    accent: Color32::from_rgb(0x7f, 0xc8, 0xe8),
-    pill: Color32::from_rgb(0xf5, 0xb2, 0x3c),
-    pill_ink: Color32::from_rgb(0x2a, 0x1a, 0x00),
-    good: Color32::from_rgb(0x9b, 0xe7, 0xbd),
-    warn: Color32::from_rgb(0xf5, 0xb2, 0x3c),
-    brand: Color32::from_rgb(230, 40, 40),
-    hills: [Color32::from_rgb(0x2a, 0x3d, 0x5a), Color32::from_rgb(0x22, 0x36, 0x3c), Color32::from_rgb(0x1b, 0x2e, 0x2b)],
-};
-
-static THEME_CELL: OnceLock<&'static Theme> = OnceLock::new();
 
 fn th() -> &'static Theme {
-    THEME_CELL.get_or_init(|| {
-        if let Ok(v) = std::env::var("SIMMIXER_THEME") {
-            return if v == "night" { &NIGHT } else { &DAY };
-        }
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        if t.wHour >= 19 || t.wHour < 6 { &NIGHT } else { &DAY }
-    })
+    &THEME
 }
 
 const EQ_FREQS: [&str; 10] = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
@@ -214,12 +163,12 @@ fn looks_like_cable(n: &str) -> bool {
 
 // ---- fonts and style ----------------------------------------------------
 
-/// The Jarvis fonts if bundled (assets/fonts), else Windows' Segoe UI.
+/// The bundled fonts (assets/fonts), else Windows' Segoe UI.
 fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
     let win = std::path::Path::new(r"C:\Windows\Fonts");
-    let bundled: [(&str, Option<&'static [u8]>); 3] = [("text", bundled_font("text")), ("light", bundled_font("light")), ("bold", bundled_font("bold"))];
-    let fallback = [("text", "segoeui.ttf"), ("light", "segoeuil.ttf"), ("bold", "seguisb.ttf")];
+    let bundled: [(&str, Option<&'static [u8]>); 3] = [("text", bundled_font("text")), ("number", bundled_font("number")), ("title", bundled_font("title"))];
+    let fallback = [("text", "segoeui.ttf"), ("number", "seguisbi.ttf"), ("title", "seguisb.ttf")];
     for ((name, b), (_, file)) in bundled.iter().zip(fallback) {
         let data = match b {
             Some(bytes) => Some(egui::FontData::from_static(bytes)),
@@ -233,7 +182,7 @@ fn fonts(ctx: &egui::Context) {
         f.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "text".into());
     }
     let base = f.families[&egui::FontFamily::Proportional].clone();
-    for fam in ["light", "bold"] {
+    for fam in ["number", "title"] {
         let mut list: Vec<String> = Vec::new();
         if f.font_data.contains_key(fam) {
             list.push(fam.into());
@@ -244,42 +193,39 @@ fn fonts(ctx: &egui::Context) {
     ctx.set_fonts(f);
 }
 
-/// The Jarvis fonts, compiled in (assets/fonts, OFL; licences alongside).
-/// Outfit is a variable font whose default instance is Thin; egui can't
-/// pick a weight yet, so it is used only for big numbers and the title,
-/// where thin is the look the spec asks for. Text is Atkinson Hyperlegible.
+/// Compiled in (assets/fonts, OFL; licences alongside). Barlow Condensed has
+/// the same shapes as the lettering in the logo; its leaning cut is for the
+/// big numbers. Text is Atkinson Hyperlegible.
 fn bundled_font(which: &str) -> Option<&'static [u8]> {
     match which {
         "text" => Some(include_bytes!("../assets/fonts/AtkinsonHyperlegible-Regular.ttf")),
-        "bold" => Some(include_bytes!("../assets/fonts/AtkinsonHyperlegible-Bold.ttf")),
-        "light" => Some(include_bytes!("../assets/fonts/Outfit-Variable.ttf")),
+        "title" => Some(include_bytes!("../assets/fonts/BarlowCondensed-Medium.ttf")),
+        "number" => Some(include_bytes!("../assets/fonts/BarlowCondensed-SemiBoldItalic.ttf")),
         _ => None,
     }
 }
 
-fn light(s: impl Into<String>, size: f32) -> RichText {
-    RichText::new(s).size(size).family(egui::FontFamily::Name("light".into()))
+fn number(s: impl Into<String>, size: f32) -> RichText {
+    RichText::new(s).size(size).family(egui::FontFamily::Name("number".into()))
 }
 
-fn bold(s: impl Into<String>, size: f32) -> RichText {
-    RichText::new(s).size(size).family(egui::FontFamily::Name("bold".into()))
+fn title(s: impl Into<String>, size: f32) -> RichText {
+    RichText::new(s).size(size).family(egui::FontFamily::Name("title".into())).color(th().ink)
 }
 
 fn style(ctx: &egui::Context) {
     fonts(ctx);
     let t = th();
-    let mut v = if t.night { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::TRANSPARENT;
-    v.window_fill = if t.night { Color32::from_rgb(0x1b, 0x28, 0x46) } else { Color32::from_rgb(0xf4, 0xf8, 0xfb) };
-    v.window_stroke = Stroke::new(1.0, t.glass_edge);
+    v.window_fill = t.menu;
+    v.window_stroke = Stroke::new(1.0, t.line);
     v.window_corner_radius = CornerRadius::same(16);
     v.menu_corner_radius = CornerRadius::same(14);
     v.extreme_bg_color = t.field;
     v.override_text_color = Some(t.ink);
     v.hyperlink_color = t.accent;
-    // selected items in lists keep the normal text colour, so the highlight
-    // has to be a light tint (a dark pill made the chosen item unreadable)
-    v.selection.bg_fill = t.accent.gamma_multiply(0.30);
+    v.selection.bg_fill = t.accent;
     v.selection.stroke = Stroke::new(1.0, t.ink);
     v.handle_shape = egui::style::HandleShape::Circle;
     let round = CornerRadius::same(18);
@@ -289,15 +235,15 @@ fn style(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.line);
     v.widgets.inactive.bg_fill = t.field;
     v.widgets.inactive.weak_bg_fill = t.field;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.glass_edge);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.line);
     v.widgets.inactive.fg_stroke = Stroke::new(1.5, t.ink);
     v.widgets.hovered.bg_fill = t.field;
     v.widgets.hovered.weak_bg_fill = t.field;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.accent);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.soft);
     v.widgets.hovered.fg_stroke = Stroke::new(1.5, t.ink);
-    v.widgets.active.bg_fill = t.pill;
-    v.widgets.active.weak_bg_fill = t.pill;
-    v.widgets.active.fg_stroke = Stroke::new(1.5, t.pill_ink);
+    v.widgets.active.bg_fill = t.accent;
+    v.widgets.active.weak_bg_fill = t.accent;
+    v.widgets.active.fg_stroke = Stroke::new(1.5, t.ink);
     v.slider_trailing_fill = true;
     ctx.all_styles_mut(|s| {
         s.visuals = v.clone();
@@ -314,118 +260,57 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-// ---- the sky ---------------------------------------------------------------
-
-fn paint_sky(ui: &egui::Ui) {
-    let t = th();
-    let r = ui.ctx().content_rect();
-    let p = ui.painter();
-    let mut mesh = egui::Mesh::default();
-    let stops = [(0.0, t.sky[0]), (0.55, t.sky[1]), (1.0, t.sky[2])];
-    for w in stops.windows(2) {
-        let (y0, c0) = w[0];
-        let (y1, c1) = w[1];
-        let top = r.top() + r.height() * y0;
-        let bot = r.top() + r.height() * y1;
-        let i = mesh.vertices.len() as u32;
-        mesh.colored_vertex(egui::pos2(r.left(), top), c0);
-        mesh.colored_vertex(egui::pos2(r.right(), top), c0);
-        mesh.colored_vertex(egui::pos2(r.left(), bot), c1);
-        mesh.colored_vertex(egui::pos2(r.right(), bot), c1);
-        mesh.add_triangle(i, i + 1, i + 2);
-        mesh.add_triangle(i + 1, i + 3, i + 2);
-    }
-    p.add(egui::Shape::mesh(mesh));
-    // sun glow (day) or a soft moon (night), top right
-    let sun = egui::pos2(r.left() + r.width() * 0.82, r.top() + r.height() * 0.07);
-    let (glow, steps, radius) = if t.night { ((210, 225, 255), 14, 160.0) } else { ((255, 246, 200), 22, 300.0) };
-    for i in (1..=steps).rev() {
-        let f = i as f32 / steps as f32;
-        let a = ((1.0 - f) * (1.0 - f) * if t.night { 26.0 } else { 60.0 }) as u8;
-        p.circle_filled(sun, radius * f, rgba_rt(glow.0, glow.1, glow.2, a));
-    }
-    if t.night {
-        p.circle_filled(sun, 16.0, Color32::from_rgb(0xee, 0xf4, 0xfb));
-    }
-    // clouds
-    let cloud = if t.night { white_a(28) } else { white_a(150) };
-    for (cx, cy, rx, ry) in [(0.55, 0.07, 120.0, 18.0), (0.60, 0.058, 64.0, 20.0), (0.93, 0.15, 110.0, 16.0), (0.90, 0.14, 56.0, 18.0)] {
-        let c = egui::pos2(r.left() + r.width() * cx, r.top() + r.height() * cy);
-        p.add(egui::Shape::ellipse_filled(c, egui::vec2(rx, ry), cloud));
-    }
-    // three layered hills along the bottom, like the Jarvis page
-    for (k, (base, amp, phase)) in [(0.84, 22.0, 0.3), (0.89, 18.0, 1.7), (0.94, 12.0, 3.1)].iter().enumerate() {
-        let mut pts = Vec::new();
-        let n = 48;
-        for i in 0..=n {
-            let x = r.left() + r.width() * i as f32 / n as f32;
-            let u = i as f32 / n as f32 * std::f32::consts::TAU;
-            let y = r.top() + r.height() * base + amp * (u * 1.3 + phase).sin() + amp * 0.5 * (u * 2.7 + phase * 2.0).sin();
-            pts.push(egui::pos2(x, y));
-        }
-        pts.push(egui::pos2(r.right(), r.bottom()));
-        pts.push(egui::pos2(r.left(), r.bottom()));
-        let mut m = egui::Mesh::default();
-        let c = t.hills[k];
-        let bottom_l = pts.len() as u32 - 1;
-        for (i, q) in pts.iter().enumerate() {
-            m.colored_vertex(*q, c);
-            let _ = i;
-        }
-        // fan from each top point down to the bottom edge
-        for i in 0..n as u32 {
-            let a = i;
-            let b = i + 1;
-            let bl = m.vertices.len() as u32;
-            m.colored_vertex(egui::pos2(pts[i as usize].x, r.bottom()), c);
-            m.colored_vertex(egui::pos2(pts[b as usize].x, r.bottom()), c);
-            m.add_triangle(a, b, bl);
-            m.add_triangle(b, bl + 1, bl);
-        }
-        let _ = bottom_l;
-        p.add(egui::Shape::mesh(m));
-    }
-}
-
-fn rgba_rt(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(r, g, b, a)
-}
-
 // ---- building blocks ------------------------------------------------------
 
-fn glass_frame(radius: u8) -> egui::Frame {
+/// Contents on a sheet of glass. The sheet goes underneath once its size is
+/// known.
+fn glass<R>(ui: &mut egui::Ui, radius: f32, margin: impl Into<egui::Margin>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let under = ui.painter().add(Shape::Noop);
+    let r = egui::Frame::new().inner_margin(margin).show(ui, add);
+    ui.painter().set(under, crate::glass::sheet(ui.ctx(), r.response.rect, radius));
+    r.inner
+}
+
+fn card<R>(ui: &mut egui::Ui, heading: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    glass(ui, 26.0, egui::Margin::symmetric(26, 20), |ui| {
+        ui.set_width(ui.available_width());
+        if !heading.is_empty() {
+            ui.label(title(heading, 26.0));
+            ui.add_space(6.0);
+        }
+        add(ui)
+    })
+}
+
+/// The knob level, set like the logo: white, with a red copy set back up and
+/// to the right.
+fn race_number(ui: &mut egui::Ui, pct: Option<i64>) {
     let t = th();
-    egui::Frame::new()
-        .fill(t.glass)
-        .stroke(Stroke::new(1.0, t.glass_edge))
-        .corner_radius(CornerRadius::same(radius))
-        .shadow(egui::Shadow { offset: [0, 14], blur: 36, spread: 0, color: Color32::from_rgba_premultiplied(20, 40, 60, 40) })
+    let size = 76.0;
+    let text = pct.map(|p| p.to_string()).unwrap_or("-".into());
+    let font = egui::FontId::new(size, egui::FontFamily::Name("number".into()));
+    let g = ui.painter().layout_no_wrap(text, font, Color32::PLACEHOLDER);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(g.size().x + size * 0.12, g.size().y), egui::Sense::hover());
+    let p = ui.painter();
+    let live = pct.is_some_and(|v| v > 0);
+    if live {
+        p.galley(rect.min + egui::vec2(0.115, -0.055) * size, g.clone(), t.accent);
+        p.galley(rect.min + egui::vec2(0.045, -0.022) * size, g.clone(), Color32::from_rgb(14, 14, 15));
+    }
+    p.galley(rect.min, g, if live { t.ink } else { t.soft });
+    ui.label(number("%", 30.0).color(t.soft));
 }
 
-fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    glass_frame(28)
-        .inner_margin(egui::Margin::symmetric(26, 20))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if !title.is_empty() {
-                ui.label(RichText::new(title).size(22.0).color(th().ink));
-                ui.add_space(6.0);
-            }
-            add(ui)
-        })
-        .inner
-}
-
-/// The Jarvis nav: a glass pill with the selected item as a dark pill.
+/// A glass bar with the selected item as a red pill.
 fn pills(ui: &mut egui::Ui, items: &[String], sel: &mut usize) -> bool {
     let t = th();
     let mut changed = false;
-    glass_frame(30).inner_margin(6).show(ui, |ui| {
+    glass(ui, 25.0, 6, |ui| {
         ui.horizontal(|ui| {
             for (i, name) in items.iter().enumerate() {
                 let on = *sel == i;
-                let b = egui::Button::new(RichText::new(name).size(16.0).color(if on { t.pill_ink } else { t.ink }))
-                    .fill(if on { t.pill } else { Color32::TRANSPARENT })
+                let b = egui::Button::new(RichText::new(name).size(16.0).color(t.ink))
+                    .fill(if on { t.accent } else { Color32::TRANSPARENT })
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(24))
                     .min_size(egui::vec2(88.0, 38.0));
@@ -439,31 +324,60 @@ fn pills(ui: &mut egui::Ui, items: &[String], sel: &mut usize) -> bool {
     changed
 }
 
+/// Quiet glass when all is well; solid amber with a "!" when it isn't, so a
+/// fault can't be taken for part of the red theme.
 fn status_pill(ui: &mut egui::Ui, ok: bool, text: &str) {
     let t = th();
-    glass_frame(30).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+    let row = |ui: &mut egui::Ui| {
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            let c = if ok { t.good } else { t.warn };
-            ui.painter().circle_filled(rect.center(), 9.0, c.gamma_multiply(0.25));
-            ui.painter().circle_filled(rect.center(), 6.0, c);
-            ui.label(RichText::new(text).size(15.0).color(if ok && !t.night { Color32::from_rgb(0x25, 0x6b, 0x46) } else { t.ink }));
+            // the title row runs right to left, so the text comes first
+            ui.label(RichText::new(text).size(15.0).color(if ok { t.ink } else { t.warn_ink }));
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            let p = ui.painter();
+            if ok {
+                p.circle_filled(rect.center(), 5.0, t.good);
+            } else {
+                p.circle_filled(rect.center(), 9.0, t.warn_ink);
+                p.text(rect.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::new(15.0, egui::FontFamily::Name("title".into())), t.warn);
+            }
         });
-    });
+    };
+    let margin = egui::Margin::symmetric(16, 8);
+    if ok {
+        glass(ui, 24.0, margin, row);
+    } else {
+        egui::Frame::new().fill(t.warn).corner_radius(CornerRadius::same(24)).inner_margin(margin).show(ui, row);
+    }
 }
 
+/// A row of shift lights: white up to -12 dB, amber above it.
 fn meter(ui: &mut egui::Ui, level_db: f64) {
     let t = th();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), t.line);
-    let frac = ((level_db + 60.0) / 60.0).clamp(0.0, 1.0) as f32;
-    if frac > 0.0 {
-        let mut fr = rect;
-        fr.set_width(rect.width() * frac);
-        let c = if level_db > -3.0 { t.brand } else if level_db > -12.0 { t.warn } else { t.good };
-        p.rect_filled(fr, CornerRadius::same(5), c);
+    let lean = rect.height() * 0.16;
+    let lights = ((rect.width() - lean) / 9.0).max(10.0) as usize;
+    let pitch = (rect.width() - lean) / lights as f32;
+    for i in 0..lights {
+        let db = -60.0 + 60.0 * (i + 1) as f64 / lights as f64;
+        let c = match (db <= level_db, db > -12.0) {
+            (true, true) => t.warn,
+            (true, false) => t.ink,
+            (false, _) => t.line,
+        };
+        let x = rect.left() + pitch * i as f32;
+        let w = pitch * 0.68;
+        let pts = vec![egui::pos2(x + lean, rect.top()), egui::pos2(x + lean + w, rect.top()), egui::pos2(x + w, rect.bottom()), egui::pos2(x, rect.bottom())];
+        p.add(Shape::convex_polygon(pts, c, Stroke::NONE));
     }
+}
+
+/// A left-aligned caption of a fixed width, so the values beside it line up.
+fn caption(ui: &mut egui::Ui, width: f32, text: RichText) {
+    ui.allocate_ui_with_layout(egui::vec2(width, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(width);
+        ui.label(text);
+    });
 }
 
 fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64; 10])]) -> bool {
@@ -492,9 +406,10 @@ fn eq_editor(ui: &mut egui::Ui, id: &str, eq: &mut Value, presets: &[(&str, [f64
     ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = 150.0;
         ui.visuals_mut().slider_trailing_fill = false;
+        let band = ((ui.available_width() + 10.0) / 10.0 - 10.0).clamp(40.0, 72.0);
         for (i, g) in gains.iter_mut().enumerate() {
             ui.vertical(|ui| {
-                ui.set_width(48.0);
+                ui.set_width(band);
                 let r = ui.add(egui::Slider::new(g, -12.0..=12.0).vertical().step_by(0.5).show_value(false));
                 ui.label(RichText::new(format!("{:+.0}", g)).size(15.0).color(t.ink));
                 ui.label(RichText::new(EQ_FREQS[i]).size(12.0).color(t.soft));
@@ -518,7 +433,7 @@ impl eframe::App for SettingsApp {
         let t = th();
         let ctx = ui.ctx().clone();
         self.read_status();
-        paint_sky(ui);
+        crate::glass::backdrop(ui);
 
         egui::Panel::bottom("nav")
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 18 }))
@@ -537,8 +452,9 @@ impl eframe::App for SettingsApp {
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 6 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(bold("40", 36.0).color(t.brand));
-                    ui.label(light("SimMixer", 36.0).color(t.ink));
+                    crate::glass::logo(ui);
+                    ui.add_space(4.0);
+                    ui.label(title("SimMixer", 38.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (ok, text) = if !self.status_fresh {
                             (false, "Engine not running".to_string())
@@ -565,7 +481,7 @@ impl eframe::App for SettingsApp {
     }
 
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
-        th().sky[2].to_normalized_gamma_f32()
+        [0.03, 0.03, 0.035, 1.0]
     }
 }
 
@@ -588,7 +504,7 @@ impl SettingsApp {
             .unwrap_or_default()
     }
 
-    /// Four glass cards: big thin knob number, live meter, EQ preset, cable.
+    /// Four glass cards: knob level as a race number, live meter, EQ preset, cable.
     fn mixer_tab(&mut self, ui: &mut egui::Ui) {
         let t = th();
         let chans = self.channels();
@@ -602,15 +518,14 @@ impl SettingsApp {
                     {
                         card(ui, "", |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).size(22.0).color(t.ink));
+                                ui.label(title(name, 26.0));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format!("Knob {knob}")).size(14.0).color(t.soft));
                                 });
                             });
                             let pct = st["percent"].as_i64();
                             ui.horizontal(|ui| {
-                                ui.label(light(pct.map(|p| p.to_string()).unwrap_or("-".into()), 64.0).color(t.ink));
-                                ui.label(light("%", 26.0).color(t.soft));
+                                race_number(ui, pct);
                             });
                             meter(ui, st["level_db"].as_f64().unwrap_or(-60.0));
                             ui.add_space(4.0);
@@ -635,12 +550,12 @@ impl SettingsApp {
         ui.add_space(12.0);
         let i = self.eq_chan;
         let mut changed = false;
-        let title = format!("{} EQ", names[i]);
+        let heading = format!("{} EQ", names[i]);
         let ch = &mut self.profile()["channels"][i];
         if ch["eq"].is_null() {
             ch["eq"] = json!({"preset": "Flat", "gains": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "headroom": true});
         }
-        card(ui, &title, |ui| {
+        card(ui, &heading, |ui| {
             if eq_editor(ui, &format!("eq{i}"), &mut ch["eq"], &EQ_BUILTIN) {
                 changed = true;
             }
@@ -685,7 +600,7 @@ impl SettingsApp {
             let mut slider = |ui: &mut egui::Ui, key: &str, label: &str, lo: f64, hi: f64, step: f64, unit: &str, def: f64| {
                 let mut v = m[key].as_f64().unwrap_or(def);
                 ui.horizontal(|ui| {
-                    ui.add_sized([170.0, 24.0], egui::Label::new(label));
+                    caption(ui, 170.0, RichText::new(label));
                     if ui.add(egui::Slider::new(&mut v, lo..=hi).step_by(step).suffix(unit)).changed() {
                         m[key] = json!(v);
                         changed = true;
@@ -832,7 +747,7 @@ impl SettingsApp {
             }
             let row = |ui: &mut egui::Ui, k: &str, v: String| {
                 ui.horizontal(|ui| {
-                    ui.add_sized([150.0, 22.0], egui::Label::new(RichText::new(k).color(t.soft)));
+                    caption(ui, 150.0, RichText::new(k).color(t.soft));
                     ui.label(v);
                 });
             };
@@ -845,7 +760,7 @@ impl SettingsApp {
         card(ui, "Channels", |ui| {
             for c in s["channels"].as_array().cloned().unwrap_or_default() {
                 ui.horizontal(|ui| {
-                    ui.add_sized([150.0, 22.0], egui::Label::new(c["name"].as_str().unwrap_or("")));
+                    caption(ui, 150.0, RichText::new(c["name"].as_str().unwrap_or("")));
                     let st = c["starves"].as_u64().unwrap_or(0);
                     let silent = c["silent_starves"].as_u64().unwrap_or(0);
                     ui.label(RichText::new(if st == 0 { "no dropouts".to_string() } else { format!("{st} dropouts since start") }).color(if st == 0 { t.good } else { t.warn }));
