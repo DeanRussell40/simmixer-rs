@@ -105,7 +105,10 @@ fn main() {
     // test builds: measure the time sound spends inside each cable
     if cfg.cable_probe {
         for c in cfg.channels.iter().filter(|c| !c.direct && c.source.contains("CABLE")) {
-            let Some(play) = wasapi::partner_render(&c.source) else {
+            // settings may hold a short name ("CABLE-A Output"): pair by the
+            // full name Windows uses, which carries the bracketed driver name
+            let full = wasapi::find_device(&c.source, false).map(|d| d.1).unwrap_or_else(|_| c.source.clone());
+            let Some(play) = wasapi::partner_render(&full) else {
                 log_line(&log, &format!("probe     {}: no single playing end for '{}'", c.name, c.source));
                 continue;
             };

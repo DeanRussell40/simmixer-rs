@@ -3,15 +3,18 @@
 //! Measures how long sound spends inside a VB-Cable: from the moment Windows
 //! hands it to the cable's playing end (what iRacing plays into) to the moment
 //! it comes out of the recording end (what the mixer reads). Windows' capture
-//! timestamps can't show this: they are stamped as blocks leave the cable. So
-//! we record both ends with their own timestamps (a loopback copy of the
-//! playing end, and a second, separate recording of the recording end) and
-//! find the delay between the two by cross-correlation.
+//! timestamps can't show this (stamped as blocks leave the cable, and ~20 ms
+//! late on the playing end's loopback). So we record both ends (a loopback
+//! copy of the playing end, and a second, separate recording of the recording
+//! end), time each block by when it could be read, and find the delay
+//! between the two by cross-correlation.
 //!
 //! It runs on its own normal-priority thread with its own streams and never
-//! touches the mixer's audio path.
+//! touches the mixer's audio path. What it reports is the time from Windows
+//! taking the sound at the playing end to the mixer being able to read it,
+//! plus about 1.5 ms (how soon a loopback copy can be read).
 
-use crate::wasapi::{com_init, find_device, make_fmt, SampleKind};
+use crate::wasapi::{com_init, find_device, make_fmt, qpc_secs, SampleKind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use windows::Win32::Media::Audio::*;
@@ -66,17 +69,23 @@ impl TimeRing {
         }
     }
 
-    /// Slots [from, from + n), or None if any is missing.
+    /// Slots [from, from + n). Timing by arrival jitters by a slot or two
+    /// between blocks, so a few missing slots are filled from the one before;
+    /// false if more than 2 % are missing.
     fn get(&self, from: i64, n: usize, out: &mut Vec<f32>) -> bool {
         out.clear();
+        let mut missing = 0;
+        let mut prev = 0.0;
         for i in from..from + n as i64 {
             let k = i.rem_euclid(RING as i64) as usize;
-            if self.at[k] != i {
-                return false;
+            if self.at[k] == i {
+                prev = self.val[k];
+            } else {
+                missing += 1;
             }
-            out.push(self.val[k]);
+            out.push(prev);
         }
-        true
+        missing * 50 <= n
     }
 }
 
@@ -175,23 +184,37 @@ unsafe fn open(name: &str, render: bool) -> windows::core::Result<(IAudioClient,
     Ok((c, cap, fname))
 }
 
-unsafe fn drain(cap: &IAudioCaptureClient, ring: &mut TimeRing) -> windows::core::Result<()> {
+/// Read every waiting block. Windows' own stamps can't be used here: on a
+/// cable's playing end they run ~20 ms late (measured 12-24). So each block
+/// is timed by when it could be read: its last frame arrived "now", and
+/// earlier blocks still waiting arrived before it.
+unsafe fn drain(cap: &IAudioCaptureClient, ring: &mut TimeRing, blocks: &mut Vec<(Vec<f32>, bool)>) -> windows::core::Result<()> {
+    blocks.clear();
     loop {
         if cap.GetNextPacketSize()? == 0 {
-            return Ok(());
+            break;
         }
         let mut data: *mut u8 = std::ptr::null_mut();
-        let (mut n, mut flags, mut pos, mut qpc) = (0u32, 0u32, 0u64, 0u64);
-        cap.GetBuffer(&mut data, &mut n, &mut flags, Some(&mut pos), Some(&mut qpc))?;
+        let (mut n, mut flags) = (0u32, 0u32);
+        cap.GetBuffer(&mut data, &mut n, &mut flags, None, None)?;
         let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
         let f = data as *const f32;
-        let t0 = qpc as f64 * 1e-7;
-        ring.push(
-            t0,
-            (0..n as usize).map(|k| if silent { 0.0 } else { 0.5 * (*f.add(2 * k) + *f.add(2 * k + 1)) }),
-        );
+        let v: Vec<f32> =
+            (0..n as usize).map(|k| if silent { 0.0 } else { 0.5 * (*f.add(2 * k) + *f.add(2 * k + 1)) }).collect();
         cap.ReleaseBuffer(n)?;
+        blocks.push((v, silent));
     }
+    let now = qpc_secs();
+    let total: usize = blocks.iter().map(|b| b.0.len()).sum();
+    let mut t = now - total as f64 / 48000.0;
+    for (v, _) in blocks.iter() {
+        // never step backwards over what the ring already holds
+        let t0 = t.max((ring.cur + 1) as f64 / R);
+        ring.push(t0, v.iter().copied());
+        t += v.len() as f64 / 48000.0;
+    }
+    ring.flush();
+    Ok(())
 }
 
 fn probe(
@@ -210,12 +233,13 @@ fn probe(
         let (mut rr, mut pr) = (TimeRing::new(), TimeRing::new());
         let mut sum = Summary { delays_ms: Vec::new(), quiet: 0, unclear: 0, gaps: 0 };
         let (mut a, mut b) = (Vec::with_capacity(WIN), Vec::with_capacity(WIN + MAX_LAG));
+        let mut blk = Vec::new();
         let mut last_try = std::time::Instant::now();
         let mut last_log = std::time::Instant::now();
         while !stop.load(Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            drain(&rcap, &mut rr)?;
-            drain(&pcap, &mut pr)?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            drain(&rcap, &mut rr, &mut blk)?;
+            drain(&pcap, &mut pr, &mut blk)?;
             if last_try.elapsed().as_millis() >= 1000 {
                 last_try = std::time::Instant::now();
                 // compare the newest half second both copies have, leaving 20 ms
@@ -286,5 +310,7 @@ mod tests {
         assert!(r.get(12000, 119, &mut out));
         assert!(out.iter().all(|&v| (v - 0.5).abs() < 1e-6));
         assert!(!r.get(12000 + 200, 10, &mut out));
+        // one missing slot in 120 is tolerated
+        assert!(r.get(12001, 120, &mut out));
     }
 }
