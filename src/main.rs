@@ -14,6 +14,7 @@ mod glass;
 mod knobs;
 mod live;
 mod mic;
+mod probe;
 mod settings;
 mod ui;
 mod updater;
@@ -100,6 +101,21 @@ fn main() {
         cinfo.push(info);
     }
     let mixer = Mixer::new(dsps, MAX_BLOCK);
+
+    // test builds: measure the time sound spends inside each cable
+    if cfg.cable_probe {
+        for c in cfg.channels.iter().filter(|c| !c.direct && c.source.contains("CABLE")) {
+            let Some(play) = wasapi::partner_render(&c.source) else {
+                log_line(&log, &format!("probe     {}: no single playing end for '{}'", c.name, c.source));
+                continue;
+            };
+            let (rec, name, stop2, lp) = (c.source.clone(), c.name.clone(), stop.clone(), log.clone());
+            std::thread::Builder::new()
+                .name(format!("probe {}", c.name))
+                .spawn(move || probe::run(rec, play, name, stop2, move |s: &str| log_line(&lp, s)))
+                .unwrap();
+        }
+    }
 
     // mic clean-up: G733 mic -> chain -> CABLE-D Input
     let mic_info = Arc::new(Mutex::new(RenderInfo { mode: "off".into() }));

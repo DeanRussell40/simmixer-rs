@@ -120,6 +120,32 @@ mod tests {
         // have no model words and never use the fallback
         assert!(name_key("CABLE-B Output (VB-Audio Cable B)").0.is_empty());
     }
+
+    #[test]
+    fn bracket_tails_pair_cable_ends() {
+        use super::bracket_tail;
+        assert_eq!(bracket_tail("CABLE-B Output (VB-Audio Cable B)"), bracket_tail("Speakers (VB-Audio Cable B)"));
+        assert_ne!(bracket_tail("CABLE Output (VB-Audio Virtual Cable)"), bracket_tail("CABLE-A Input (VB-Audio Cable A)"));
+        assert_eq!(bracket_tail("no brackets"), None);
+    }
+}
+
+/// The render endpoint that pairs with a cable's capture end: the only one
+/// with the same bracketed tail, e.g. "(VB-Audio Cable B)".
+pub fn partner_render(capture_name: &str) -> Option<String> {
+    let tail = bracket_tail(capture_name)?;
+    let hits: Vec<String> = list_devices(true).into_iter().filter(|r| bracket_tail(r).as_deref() == Some(tail.as_str())).collect();
+    if hits.len() == 1 {
+        hits.into_iter().next()
+    } else {
+        None
+    }
+}
+
+pub fn bracket_tail(name: &str) -> Option<String> {
+    let a = name.rfind('(')?;
+    let b = name[a..].find(')')? + a;
+    Some(name[a..=b].to_lowercase())
 }
 
 /// Friendly names of the active endpoints (for the settings window).
@@ -169,7 +195,7 @@ pub struct Fmt {
     pub kind: SampleKind,
 }
 
-fn make_fmt(ch: u16, kind: SampleKind) -> WAVEFORMATEXTENSIBLE {
+pub(crate) fn make_fmt(ch: u16, kind: SampleKind) -> WAVEFORMATEXTENSIBLE {
     let (bits, valid, sub) = match kind {
         SampleKind::F32 => (32, 32, SUB_FLOAT),
         SampleKind::I16 => (16, 16, SUB_PCM),
