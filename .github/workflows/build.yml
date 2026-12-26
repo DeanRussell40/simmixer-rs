@@ -31,4 +31,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          # a tag with a dash (v0.2.15-test) is a test build: never "latest", so the
+          # app's update button doesn't offer it
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: target/release/simmixer-engine.exe
