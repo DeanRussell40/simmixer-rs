@@ -47,10 +47,11 @@ const EQ_BUILTIN: [(&str, [f64; 10]); 8] = [
     ("Flat", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
     // Measured on iRacing laps in 7 cars: tyre scrub is a hump at about
     // 700-900 Hz in all of them. Both lift that, keep the bass, and ease
-    // 2-8 kHz, where the spotter's consonants sit. Open wheelers put more of
+    // 4-8 kHz, where the spotter's consonants sit. 2 kHz is cut less, because
+    // clean laps don't show how much of a big slide is up there. Open wheelers put more of
     // their engine note at 200-230 Hz, so 250 Hz comes down instead of 500.
-    ("iRacing sports car", [0.0, 1.0, 1.0, 0.0, -2.0, 4.0, -3.0, -3.0, -3.0, 0.0]),
-    ("iRacing open wheeler", [0.0, 1.0, 1.0, -2.0, 0.0, 4.0, -2.0, -2.0, -2.0, 0.0]),
+    ("iRacing sports car", [0.0, 1.0, 1.0, 0.0, -2.0, 4.0, -1.0, -3.0, -3.0, 0.0]),
+    ("iRacing open wheeler", [0.0, 1.0, 1.0, -2.0, 0.0, 4.0, -1.0, -2.0, -2.0, 0.0]),
     ("Voice clarity", [-12.0, -8.0, -4.0, -1.0, 0.0, 1.0, 3.0, 4.0, 1.0, -1.0]),
     ("Bass cut", [-12.0, -8.0, -5.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
     ("Bass boost", [6.0, 6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
