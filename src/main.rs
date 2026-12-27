@@ -207,10 +207,10 @@ fn main() {
     {
         let (spk, per, ex, r2, i2, t2, s2) =
             (cfg.speakers.clone(), cfg.period_ms, cfg.exclusive_out, rst.clone(), rinfo.clone(), tap.clone(), stop.clone());
-        let oq = cfg.own_queue;
+        let (oq, qms) = (cfg.own_queue, cfg.queue_ms);
         std::thread::Builder::new()
             .name("render".into())
-            .spawn(move || wasapi::render_thread(spk, per, ex, oq, mixer, r2, i2, t2, s2))
+            .spawn(move || wasapi::render_thread(spk, per, ex, oq, qms, mixer, r2, i2, t2, s2))
             .unwrap();
     }
     let kstatus = Arc::new(Mutex::new(String::from("no knob port in json")));
