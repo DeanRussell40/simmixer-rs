@@ -545,7 +545,7 @@ fn run_render(
         let (client, fmt, buf_frames, excl) = chosen.unwrap();
         if pushed {
             let _ = CloseHandle(ev);
-            return run_own_queue(client, fmt, buf_frames, &fname, mixer, rst, info, stop);
+            return run_own_queue(client, fmt, buf_frames, &fname, mixer, rst, info, tap, stop);
         }
         client.SetEventHandle(ev)?;
         let rc: IAudioRenderClient = client.GetService()?;
@@ -675,9 +675,12 @@ unsafe fn run_own_queue(
     mixer: &mut Mixer,
     rst: &RenderStats,
     info: &Mutex<RenderInfo>,
+    tap: &Option<Arc<Mutex<Tap>>>,
     stop: &AtomicBool,
 ) -> windows::core::Result<()> {
     let rc: IAudioRenderClient = client.GetService()?;
+    let clock: IAudioClock = client.GetService()?;
+    let clock_f = clock.GetFrequency()? as f64;
     let period = buf_frames / 3;
     let mut q = OwnQueue::new(2 * period + RATE / 1000, period);
     rst.period_us.store((period as f64 * 1e6 / RATE as f64) as u64, Relaxed);
@@ -700,6 +703,7 @@ unsafe fn run_own_queue(
     let p = rc.GetBuffer(n)?;
     std::ptr::write_bytes(p, 0, n as usize * fmt.ch as usize * bytes_per(fmt.kind));
     rc.ReleaseBuffer(n, 0)?;
+    let mut written: u64 = n as u64;
     client.Start()?;
     let mut last = qpc_secs();
     let r = (|| -> windows::core::Result<()> {
@@ -724,6 +728,25 @@ unsafe fn run_own_queue(
                     let p = rc.GetBuffer(n)?;
                     write_out(p, mix, fmt);
                     rc.ReleaseBuffer(n, 0)?;
+                    // test tap: what we send, and when its first frame plays
+                    if let Some(t) = tap {
+                        if let Ok(mut t) = t.try_lock() {
+                            let (mut pos, mut qpc) = (0u64, 0u64);
+                            if clock.GetPosition(&mut pos, Some(&mut qpc)).is_ok() {
+                                let pos_frames = pos as f64 * RATE as f64 / clock_f;
+                                let dac = qpc as f64 * 1e-7 + (written as f64 - pos_frames) / RATE as f64;
+                                let nb = t.nblocks.load(Relaxed) as usize;
+                                t.blocks[nb % TAP_BLOCKS] = (written, dac);
+                                t.nblocks.store(nb as u64 + 1, Relaxed);
+                            }
+                            let tp = t.pos.load(Relaxed) as usize;
+                            for (k, fr) in mix.iter().enumerate() {
+                                t.buf[(tp + k) % TAP_FRAMES] = fr[0];
+                            }
+                            t.pos.store((tp + mix.len()) as u64, Relaxed);
+                        }
+                    }
+                    written += n as u64;
                 }
                 Tick::Stuck(_) => {
                     // the device has stopped taking sound: open it again
