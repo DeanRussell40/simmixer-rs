@@ -49,6 +49,18 @@ fn main() {
         settings::run();
         return;
     }
+    // One mixer only: a second copy can't get the headset (exclusive) or the
+    // knob box, and showed "Headset: error 0x8889000A" on 28 Dec. Opening
+    // SimMixer again just opens its window.
+    let _single = match single_instance() {
+        Some(h) => h,
+        None => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--settings").spawn();
+            }
+            return;
+        }
+    };
     let tap_on = std::env::args().any(|a| a == "--tap");
     let windows_start = std::env::args().any(|a| a == autostart::FLAG);
     autostart::upgrade();
@@ -285,13 +297,38 @@ fn main() {
     ui::run(ui_state);
 }
 
+const RESTARTED: &str = "--restarted";
+
+/// Holds a named mutex for the life of the mixer. None if another mixer has
+/// it. A copy started by restart_self waits up to 10 s for the old one to
+/// exit; Windows releases the mutex when a process ends, even if it crashed.
+fn single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::*;
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let h = CreateMutexW(None, true, windows::core::w!("Local\\SimMixerEngine")).ok()?;
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return Some(h);
+        }
+        let wait = if std::env::args().any(|a| a == RESTARTED) { 10_000 } else { 0 };
+        let r = WaitForSingleObject(h, wait);
+        if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+            Some(h)
+        } else {
+            let _ = CloseHandle(h);
+            None
+        }
+    }
+}
+
 /// Stop the audio, start a fresh copy of the (possibly just updated) exe,
 /// and let the UI remove the tray icon and exit. About half a second of
 /// silence.
 fn restart_self(stop: &AtomicBool) {
     stop.store(true, Relaxed);
     std::thread::sleep(Duration::from_millis(400));
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != autostart::FLAG).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != autostart::FLAG && a != RESTARTED).collect();
+    args.push(RESTARTED.into());
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).args(args).spawn();
     }
