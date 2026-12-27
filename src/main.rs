@@ -329,6 +329,7 @@ fn status_loop(s: StatusSources) {
     let mut mic_in_use = false;
     let mut ticks = 0u32;
     let mut repairs = [0u64; 3];
+    let mut refused_seen = 0u64;
     wasapi::com_init();
     const TICK: Duration = Duration::from_millis(250);
     loop {
@@ -403,6 +404,11 @@ fn status_loop(s: StatusSources) {
             }
         }
         repairs = r;
+        let refused = s.rst.top_up_refused.load(Relaxed);
+        if refused > refused_seen {
+            log_line(&s.log, &format!("output    late requests; top-up refused, so nothing was written ({refused} times so far)"));
+            refused_seen = refused;
+        }
         let (mi, mo) = *s.mic_levels.lock().unwrap();
         let v = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),

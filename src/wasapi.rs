@@ -406,6 +406,8 @@ pub struct RenderStats {
     pub clamped: AtomicU64,
     /// repairs of a slowed-down output, by kind (see watchdog.rs)
     pub topped_up: AtomicU64,
+    /// top-ups Windows refused, normally because the queue was full after all
+    pub top_up_refused: AtomicU64,
     pub restarted: AtomicU64,
     pub reopened: AtomicU64,
 }
@@ -602,13 +604,15 @@ fn run_render(
             match repair {
                 None => {}
                 Some(Repair::TopUp) => {
-                    rst.topped_up.fetch_add(1, Relaxed);
                     // refused if the queue turns out to be full; the watchdog
                     // goes on to the next repair if this one didn't help
                     if let Ok(p) = rc.GetBuffer(buf_frames) {
                         write_out(p, mixer.render(buf_frames as usize, period_frames), fmt);
                         rc.ReleaseBuffer(buf_frames, 0)?;
                         written += buf_frames as u64;
+                        rst.topped_up.fetch_add(1, Relaxed);
+                    } else {
+                        rst.top_up_refused.fetch_add(1, Relaxed);
                     }
                 }
                 Some(Repair::Restart) => {
