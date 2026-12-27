@@ -29,6 +29,7 @@ features = [
     "Win32_Networking_WinHttp",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
     "Win32_System_Com",

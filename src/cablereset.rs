@@ -1,4 +1,4 @@
-//! Restart the VB-Cable drivers once, just after Windows starts.
+//! Restart the VB-Cable drivers once, just after Dean signs in to Windows.
 //!
 //! Measured 27 Dec: after a driver restart the spotter (CABLE-A) runs
 //! 46-49 ms instead of 63 ms, and keeps that over mixer restarts, but a PC
@@ -7,7 +7,7 @@
 //! simmixer.json as "engine_cable_reset_task"). No new start-up entry: it
 //! runs from SimMixer's own start, and only when
 //!   - the task is named in simmixer.json (off by default),
-//!   - Windows started less than UPTIME_LIMIT ago, so a mixer restart later
+//!   - Dean signed in less than SIGNIN_LIMIT ago, so a mixer restart later
 //!     in the day never drops the cables under a running game, and
 //!   - the sim isn't running.
 
@@ -16,13 +16,36 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const UPTIME_LIMIT: Duration = Duration::from_secs(10 * 60);
+const SIGNIN_LIMIT: Duration = Duration::from_secs(10 * 60);
 const TASK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Time for the cable endpoints to come back after the task ends.
 const SETTLE: Duration = Duration::from_secs(3);
 
-fn uptime() -> Duration {
-    Duration::from_millis(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })
+/// Time since Dean signed in. Not the Windows uptime: with Fast Startup a
+/// shut-down and power-on keeps the uptime counting (the kernel hibernates),
+/// but it always means a fresh sign-in. Falls back to uptime if Windows
+/// won't say.
+fn since_signin() -> Duration {
+    use windows::Win32::System::RemoteDesktop::*;
+    unsafe {
+        let mut buf = windows::core::PWSTR::null();
+        let mut len = 0u32;
+        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfo, &mut buf, &mut len).is_ok()
+            && !buf.is_null()
+            && len as usize >= std::mem::size_of::<WTSINFOW>()
+        {
+            let info = &*(buf.0 as *const WTSINFOW);
+            let (logon, now) = (info.LogonTime, info.CurrentTime);
+            WTSFreeMemory(buf.0 as *mut _);
+            if logon > 0 && now >= logon {
+                // FILETIME ticks are 100 ns
+                return Duration::from_micros(((now - logon) / 10) as u64);
+            }
+        } else if !buf.is_null() {
+            WTSFreeMemory(buf.0 as *mut _);
+        }
+        Duration::from_millis(windows::Win32::System::SystemInformation::GetTickCount64())
+    }
 }
 
 fn schtasks(args: &[&str]) -> Option<String> {
@@ -42,8 +65,8 @@ fn task_running(task: &str) -> Option<bool> {
 /// Returns a line for the log, or None when nothing was due.
 pub fn maybe_reset(task: Option<&str>) -> Option<String> {
     let task = task.filter(|t| !t.is_empty())?;
-    let up = uptime();
-    if up > UPTIME_LIMIT {
+    let up = since_signin();
+    if up > SIGNIN_LIMIT {
         return None;
     }
     if crate::updater::iracing_running() {
@@ -64,6 +87,6 @@ pub fn maybe_reset(task: Option<&str>) -> Option<String> {
         }
     }
     std::thread::sleep(SETTLE);
-    Some(format!("cable reset: task '{task}' done in {:.1} s ({} s after Windows start)",
+    Some(format!("cable reset: task '{task}' done in {:.1} s ({} s after sign-in)",
         t0.elapsed().as_secs_f64(), up.as_secs()))
 }
