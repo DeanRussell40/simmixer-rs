@@ -1,5 +1,6 @@
 //! simmixer-engine: native low-latency replacement for SimMixer's audio path.
-//! Reads simmixer.json (never writes it). Run it with SimMixer closed.
+//! The engine only reads simmixer.json; the settings window (--settings) also
+//! writes it. Run it with SimMixer closed.
 //!   simmixer-engine.exe [--tap]
 //! Log: %USERPROFILE%\simmixer_engine.log (every 30 s)
 
