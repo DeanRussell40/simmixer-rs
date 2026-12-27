@@ -4,7 +4,7 @@
 //! Seen on the G733 (23 Dec 2026): the driver's queue slips from two buffers to
 //! one, after which it asks for a 3 ms buffer only every 8 ms and never
 //! catches up, so most of the sound is lost ("robot voice"). A late mixer
-//! doesn't cause it, and it happens with the battery reader off.
+//! doesn't cause it.
 
 /// This many requests in a row, each well over the period, is a slowdown and
 /// not a hiccup: about 65 ms at 8 ms each.
