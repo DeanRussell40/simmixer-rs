@@ -158,7 +158,7 @@ pub fn swap_in(exe: &Path, new: &Path) -> Result<(), String> {
 }
 
 /// Also true when Windows won't say, so an update can't interrupt a race.
-fn iracing_running() -> bool {
+pub fn iracing_running() -> bool {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return true };

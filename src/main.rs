@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
+mod cablereset;
 mod config;
 mod dsp;
 mod engine;
@@ -67,6 +68,11 @@ fn main() {
     log_line(&log, &format!("start     simmixer-engine {} speakers='{}' boost={} channels={}{}",
         env!("CARGO_PKG_VERSION"), cfg.speakers, cfg.boost, cfg.channels.len(),
         if cfg.duck_on { " (ducking in json is ON but not implemented yet)" } else { "" }));
+
+    // before any cable is opened: a driver restart drops open streams
+    if let Some(l) = cablereset::maybe_reset(cfg.cable_reset_task.as_deref()) {
+        log_line(&log, &l);
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut dsps = Vec::new();

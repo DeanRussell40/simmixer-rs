@@ -45,6 +45,9 @@ pub struct Config {
     pub period_ms: Option<f64>,
     /// Allow exclusive output (engine_exclusive_out, default true).
     pub exclusive_out: bool,
+    /// Admin task to run once just after Windows starts, to restart the cable
+    /// drivers (engine_cable_reset_task; off when missing).
+    pub cable_reset_task: Option<String>,
 }
 
 pub fn home() -> PathBuf {
@@ -113,5 +116,6 @@ pub fn load() -> Result<Config, String> {
         duck_on: prof["duck"]["on"].as_bool().unwrap_or(false),
         period_ms: v["engine_period_ms"].as_f64(),
         exclusive_out: v["engine_exclusive_out"].as_bool().unwrap_or(true),
+        cable_reset_task: v["engine_cable_reset_task"].as_str().map(|s| s.to_string()),
     })
 }
