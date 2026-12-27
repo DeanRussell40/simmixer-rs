@@ -435,6 +435,7 @@ pub fn render_thread(
     period_ms: Option<f64>,
     exclusive: bool,
     own_queue: bool,
+    queue_ms: Option<f64>,
     mut mixer: Mixer,
     rst: Arc<RenderStats>,
     info: Arc<Mutex<RenderInfo>>,
@@ -447,7 +448,7 @@ pub fn render_thread(
     let mut own_queue = own_queue;
     while !stop.load(Relaxed) {
         let before = rst.reopened.load(Relaxed);
-        let r = run_render(&speakers, period_ms, exclusive, own_queue, &mut mixer, &mut dog, &rst, &info, &tap, &stop);
+        let r = run_render(&speakers, period_ms, exclusive, own_queue, queue_ms, &mut mixer, &mut dog, &rst, &info, &tap, &stop);
         // our own queue got stuck: this device doesn't play well with it, so
         // use the driver's queue (with its watchdog) from now on
         if own_queue && rst.reopened.load(Relaxed) > before && info.lock().unwrap().mode.contains("own queue") {
@@ -469,6 +470,7 @@ fn run_render(
     period_ms: Option<f64>,
     exclusive: bool,
     own_queue: bool,
+    queue_ms: Option<f64>,
     mixer: &mut Mixer,
     dog: &mut Watchdog,
     rst: &RenderStats,
@@ -481,6 +483,7 @@ fn run_render(
         let ev = CreateEventW(None, false, false, None)?;
         let mut chosen: Option<(IAudioClient, Fmt, u32, bool)> = None; // client, fmt, frames, exclusive
         let mut pushed = false; // exclusive with our own queue
+        let mut own_period = 0u32; // the period we asked for, in frames
 
         if exclusive {
             let probe: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
@@ -525,6 +528,7 @@ fn run_render(
                         let frames = c.GetBufferSize()?;
                         chosen = Some((c, Fmt { ch, kind }, frames, true));
                         pushed = own;
+                        own_period = (per as f64 * RATE as f64 / 1e7).round() as u32;
                         break 'modes;
                     }
                 }
@@ -545,7 +549,7 @@ fn run_render(
         let (client, fmt, buf_frames, excl) = chosen.unwrap();
         if pushed {
             let _ = CloseHandle(ev);
-            return run_own_queue(client, fmt, buf_frames, &fname, mixer, rst, info, tap, stop);
+            return run_own_queue(client, fmt, buf_frames, own_period, queue_ms, &fname, mixer, rst, info, tap, stop);
         }
         client.SetEventHandle(ev)?;
         let rc: IAudioRenderClient = client.GetService()?;
@@ -603,7 +607,9 @@ fn run_render(
                         let pos_frames = pos as f64 * RATE as f64 / clock_f;
                         let dac = qpc as f64 * 1e-7 + (written as f64 - pos_frames) / RATE as f64;
                         let nb = t.nblocks.load(Relaxed) as usize;
-                        let w = written;
+                        // numbered by the tap's own position, which starts at the
+                        // first real block (written also counts the start-up silence)
+                        let w = t.pos.load(Relaxed);
                         t.blocks[nb % TAP_BLOCKS] = (w, dac);
                         t.nblocks.store(nb as u64 + 1, Relaxed);
                     }
@@ -671,6 +677,8 @@ unsafe fn run_own_queue(
     client: IAudioClient,
     fmt: Fmt,
     buf_frames: u32,
+    period: u32,
+    queue_ms: Option<f64>,
     fname: &str,
     mixer: &mut Mixer,
     rst: &RenderStats,
@@ -681,8 +689,15 @@ unsafe fn run_own_queue(
     let rc: IAudioRenderClient = client.GetService()?;
     let clock: IAudioClock = client.GetService()?;
     let clock_f = clock.GetFrequency()? as f64;
-    let period = buf_frames / 3;
-    let mut q = OwnQueue::new(2 * period + RATE / 1000, period);
+    // The G733 hands back a bigger buffer than asked for (24 ms for 9 ms on
+    // 27 Dec), so size the queue from the period we asked for, not the
+    // buffer: two periods plus 1 ms unless engine_queue_ms says otherwise.
+    let target = match queue_ms {
+        Some(ms) => (ms * RATE as f64 / 1000.0).round() as u32,
+        None => 2 * period + RATE / 1000,
+    }
+    .clamp(period.max(48), buf_frames);
+    let mut q = OwnQueue::new(target, period);
     rst.period_us.store((period as f64 * 1e6 / RATE as f64) as u64, Relaxed);
     let lat = client.GetStreamLatency().unwrap_or(0);
     info.lock().unwrap().mode = format!(
@@ -736,7 +751,9 @@ unsafe fn run_own_queue(
                                 let pos_frames = pos as f64 * RATE as f64 / clock_f;
                                 let dac = qpc as f64 * 1e-7 + (written as f64 - pos_frames) / RATE as f64;
                                 let nb = t.nblocks.load(Relaxed) as usize;
-                                t.blocks[nb % TAP_BLOCKS] = (written, dac);
+                                // numbered by the tap's own position (written also
+                                // counts the start-up silence)
+                                t.blocks[nb % TAP_BLOCKS] = (t.pos.load(Relaxed), dac);
                                 t.nblocks.store(nb as u64 + 1, Relaxed);
                             }
                             let tp = t.pos.load(Relaxed) as usize;
