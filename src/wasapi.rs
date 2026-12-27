@@ -1,7 +1,7 @@
 //! WASAPI plumbing: find endpoints by name, event-driven capture and render.
 
 use crate::engine::{ChanStats, Mixer};
-use crate::watchdog::{Repair, Watchdog};
+use crate::watchdog::{OwnQueue, Repair, Tick, Watchdog};
 use rtrb::Producer;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -406,6 +406,10 @@ pub struct RenderStats {
     pub clamped: AtomicU64,
     /// repairs of a slowed-down output, by kind (see watchdog.rs)
     pub topped_up: AtomicU64,
+    /// own-queue ticks that found less than one period queued
+    pub queue_low: AtomicU64,
+    /// 1 once the own queue was given up for the driver's
+    pub own_queue_dropped: AtomicU64,
     pub restarted: AtomicU64,
     pub reopened: AtomicU64,
 }
@@ -430,6 +434,7 @@ pub fn render_thread(
     speakers: String,
     period_ms: Option<f64>,
     exclusive: bool,
+    own_queue: bool,
     mut mixer: Mixer,
     rst: Arc<RenderStats>,
     info: Arc<Mutex<RenderInfo>>,
@@ -439,8 +444,17 @@ pub fn render_thread(
     com_init();
     let _mm = mmcss();
     let mut dog = Watchdog::default();
+    let mut own_queue = own_queue;
     while !stop.load(Relaxed) {
-        if let Err(e) = run_render(&speakers, period_ms, exclusive, &mut mixer, &mut dog, &rst, &info, &tap, &stop) {
+        let before = rst.reopened.load(Relaxed);
+        let r = run_render(&speakers, period_ms, exclusive, own_queue, &mut mixer, &mut dog, &rst, &info, &tap, &stop);
+        // our own queue got stuck: this device doesn't play well with it, so
+        // use the driver's queue (with its watchdog) from now on
+        if own_queue && rst.reopened.load(Relaxed) > before && info.lock().unwrap().mode.contains("own queue") {
+            own_queue = false;
+            rst.own_queue_dropped.store(1, Relaxed);
+        }
+        if let Err(e) = r {
             info.lock().unwrap().mode = format!("error: {e}");
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
@@ -454,6 +468,7 @@ fn run_render(
     speakers: &str,
     period_ms: Option<f64>,
     exclusive: bool,
+    own_queue: bool,
     mixer: &mut Mixer,
     dog: &mut Watchdog,
     rst: &RenderStats,
@@ -465,6 +480,7 @@ fn run_render(
         let (dev, fname) = find_device(speakers, true)?;
         let ev = CreateEventW(None, false, false, None)?;
         let mut chosen: Option<(IAudioClient, Fmt, u32, bool)> = None; // client, fmt, frames, exclusive
+        let mut pushed = false; // exclusive with our own queue
 
         if exclusive {
             let probe: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
@@ -482,27 +498,35 @@ fn run_render(
                 (8, SampleKind::I24in32),
                 (8, SampleKind::I16),
             ];
-            for (ch, kind) in tries {
-                let f = make_fmt(ch, kind);
-                let pf = &f as *const _ as *const WAVEFORMATEX;
-                if probe.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, pf, None).is_err() {
-                    continue;
-                }
-                let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-                let mut r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, per, per, pf, None);
-                let mut c = c;
-                if let Err(e) = &r {
-                    if e.code().0 == E_NOT_ALIGNED {
-                        let frames = c.GetBufferSize()?;
-                        let aligned = (10_000_000.0 * frames as f64 / RATE as f64 + 0.5) as i64;
-                        c = dev.Activate(CLSCTX_ALL, None)?;
-                        r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, aligned, aligned, pf, None);
+            // our own queue first (no event, buffer of 3 periods); the driver's
+            // event-driven queue only if the device refuses that
+            let modes: &[bool] = if own_queue { &[true, false] } else { &[false] };
+            'modes: for &own in modes {
+                for &(ch, kind) in tries.iter() {
+                    let f = make_fmt(ch, kind);
+                    let pf = &f as *const _ as *const WAVEFORMATEX;
+                    if probe.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, pf, None).is_err() {
+                        continue;
                     }
-                }
-                if r.is_ok() {
-                    let frames = c.GetBufferSize()?;
-                    chosen = Some((c, Fmt { ch, kind }, frames, true));
-                    break;
+                    let (flags, bufd) = if own { (0, 3 * per) } else { (AUDCLNT_STREAMFLAGS_EVENTCALLBACK, per) };
+                    let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+                    let mut r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, flags, bufd, per, pf, None);
+                    let mut c = c;
+                    if let Err(e) = &r {
+                        if e.code().0 == E_NOT_ALIGNED {
+                            let frames = c.GetBufferSize()?;
+                            let aligned = (10_000_000.0 * frames as f64 / RATE as f64 + 0.5) as i64;
+                            let ap = if own { aligned / 3 } else { aligned };
+                            c = dev.Activate(CLSCTX_ALL, None)?;
+                            r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, flags, aligned, ap, pf, None);
+                        }
+                    }
+                    if r.is_ok() {
+                        let frames = c.GetBufferSize()?;
+                        chosen = Some((c, Fmt { ch, kind }, frames, true));
+                        pushed = own;
+                        break 'modes;
+                    }
                 }
             }
         }
@@ -519,6 +543,10 @@ fn run_render(
             chosen = Some((c, mf, frames, false));
         }
         let (client, fmt, buf_frames, excl) = chosen.unwrap();
+        if pushed {
+            let _ = CloseHandle(ev);
+            return run_own_queue(client, fmt, buf_frames, &fname, mixer, rst, info, stop);
+        }
         client.SetEventHandle(ev)?;
         let rc: IAudioRenderClient = client.GetService()?;
         let clock: IAudioClock = client.GetService()?;
@@ -633,6 +661,92 @@ fn run_render(
         let _ = CloseHandle(ev);
         Ok(())
     }
+}
+
+/// Exclusive output fed from our own queue (0.2.16): every millisecond, see
+/// how much is still queued and top it up to about two periods plus 1 ms. The
+/// driver never has to ask for a block, so its queue can't slip to one.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_own_queue(
+    client: IAudioClient,
+    fmt: Fmt,
+    buf_frames: u32,
+    fname: &str,
+    mixer: &mut Mixer,
+    rst: &RenderStats,
+    info: &Mutex<RenderInfo>,
+    stop: &AtomicBool,
+) -> windows::core::Result<()> {
+    let rc: IAudioRenderClient = client.GetService()?;
+    let period = buf_frames / 3;
+    let mut q = OwnQueue::new(2 * period + RATE / 1000, period);
+    rst.period_us.store((period as f64 * 1e6 / RATE as f64) as u64, Relaxed);
+    let lat = client.GetStreamLatency().unwrap_or(0);
+    info.lock().unwrap().mode = format!(
+        "exclusive {:?} {}ch, own queue {:.2} ms (period {:.2} ms, buffer {:.2} ms), stream latency {:.2} ms ({fname})",
+        fmt.kind,
+        fmt.ch,
+        q.target as f64 * 1000.0 / RATE as f64,
+        period as f64 * 1000.0 / RATE as f64,
+        buf_frames as f64 * 1000.0 / RATE as f64,
+        lat as f64 / 10_000.0
+    );
+    let timer = CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?;
+    let due: i64 = -10_000; // 1 ms
+    SetWaitableTimer(timer, &due, 1, None, None, false)?;
+
+    // prefill silence to the target, then start
+    let n = q.target.min(buf_frames);
+    let p = rc.GetBuffer(n)?;
+    std::ptr::write_bytes(p, 0, n as usize * fmt.ch as usize * bytes_per(fmt.kind));
+    rc.ReleaseBuffer(n, 0)?;
+    client.Start()?;
+    let mut last = qpc_secs();
+    let r = (|| -> windows::core::Result<()> {
+        while !stop.load(Relaxed) {
+            if WaitForSingleObject(timer, 100) != WAIT_OBJECT_0 {
+                rst.late_events.fetch_add(1, Relaxed);
+                continue;
+            }
+            let t0 = qpc_secs();
+            if t0 - last > 0.004 {
+                rst.late_events.fetch_add(1, Relaxed);
+            }
+            last = t0;
+            let queued = client.GetCurrentPadding()?;
+            if q.is_low(queued) {
+                rst.queue_low.fetch_add(1, Relaxed);
+            }
+            match q.tick(queued, buf_frames - queued) {
+                Tick::Write(0) => continue,
+                Tick::Write(n) => {
+                    let mix = mixer.render(n as usize, period as usize);
+                    let p = rc.GetBuffer(n)?;
+                    write_out(p, mix, fmt);
+                    rc.ReleaseBuffer(n, 0)?;
+                }
+                Tick::Stuck(_) => {
+                    // the device has stopped taking sound: open it again
+                    rst.reopened.fetch_add(1, Relaxed);
+                    return Ok(());
+                }
+            }
+            let dt = ((qpc_secs() - t0) * 1e6) as u64;
+            rst.callbacks.fetch_add(1, Relaxed);
+            if dt > rst.worst_us.load(Relaxed) {
+                rst.worst_us.store(dt, Relaxed);
+            }
+            if dt as f64 > 0.5 * period as f64 * 1e6 / RATE as f64 {
+                rst.over_half.fetch_add(1, Relaxed);
+            }
+            rst.limiter_frames.store(mixer.limiter.active_frames, Relaxed);
+            rst.clamped.store(mixer.limiter.clamped, Relaxed);
+        }
+        Ok(())
+    })();
+    let _ = client.Stop();
+    let _ = CloseHandle(timer);
+    r
 }
 
 /// A plain shared-mode render stream (used for the cleaned mic into
