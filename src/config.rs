@@ -48,6 +48,9 @@ pub struct Config {
     pub period_ms: Option<f64>,
     /// Allow exclusive output (engine_exclusive_out, default true).
     pub exclusive_out: bool,
+    /// Feed an exclusive output from our own queue (engine_own_queue,
+    /// default true since 0.2.16); false = the driver's event-driven queue.
+    pub own_queue: bool,
 }
 
 pub fn home() -> PathBuf {
@@ -117,5 +120,6 @@ pub fn load() -> Result<Config, String> {
         duck_on: prof["duck"]["on"].as_bool().unwrap_or(false),
         period_ms: v["engine_period_ms"].as_f64(),
         exclusive_out: v["engine_exclusive_out"].as_bool().unwrap_or(true),
+        own_queue: v["engine_own_queue"].as_bool().unwrap_or(true),
     })
 }

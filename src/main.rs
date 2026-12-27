@@ -190,9 +190,10 @@ fn main() {
     {
         let (spk, per, ex, r2, i2, t2, s2) =
             (cfg.speakers.clone(), cfg.period_ms, cfg.exclusive_out, rst.clone(), rinfo.clone(), tap.clone(), stop.clone());
+        let oq = cfg.own_queue;
         std::thread::Builder::new()
             .name("render".into())
-            .spawn(move || wasapi::render_thread(spk, per, ex, mixer, r2, i2, t2, s2))
+            .spawn(move || wasapi::render_thread(spk, per, ex, oq, mixer, r2, i2, t2, s2))
             .unwrap();
     }
     let kstatus = Arc::new(Mutex::new(String::from("no knob port in json")));
@@ -337,6 +338,7 @@ fn status_loop(s: StatusSources) {
     let mut mic_in_use = false;
     let mut ticks = 0u32;
     let mut repairs = [0u64; 3];
+    let mut queue_low_seen = 0u64;
     wasapi::com_init();
     const TICK: Duration = Duration::from_millis(250);
     loop {
@@ -411,6 +413,14 @@ fn status_loop(s: StatusSources) {
             }
         }
         repairs = r;
+        let low = s.rst.queue_low.load(Relaxed);
+        if low > queue_low_seen {
+            log_line(&s.log, &format!("output    own queue ran below one period ({low} ticks so far)"));
+            queue_low_seen = low;
+        }
+        if s.rst.own_queue_dropped.swap(0, Relaxed) == 1 {
+            log_line(&s.log, "output    WARNING own queue got stuck; using the driver's queue instead");
+        }
         let (mi, mo) = *s.mic_levels.lock().unwrap();
         let battery = *s.battery.lock().unwrap();
         let v = serde_json::json!({

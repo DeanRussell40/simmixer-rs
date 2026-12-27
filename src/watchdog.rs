@@ -56,6 +56,49 @@ impl Watchdog {
     }
 }
 
+/// Our own queue on an exclusive output (0.2.16). Instead of waiting for the
+/// driver to ask for each block, which is what slips on the G733, we look at
+/// how much is still queued every millisecond and top it up to `target`
+/// frames ourselves. How many to write, and whether the queue ran low.
+pub struct OwnQueue {
+    pub target: u32,
+    pub low_mark: u32,
+    /// ticks in a row with nothing left queued
+    pub empty_run: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Tick {
+    /// write this many frames (0 = still full enough)
+    Write(u32),
+    /// the queue has been empty for this many ticks in a row: the device is
+    /// not taking what we give it
+    Stuck(u32),
+}
+
+impl OwnQueue {
+    pub fn new(target: u32, low_mark: u32) -> OwnQueue {
+        OwnQueue { target, low_mark, empty_run: 0 }
+    }
+
+    /// `queued` is GetCurrentPadding, `room` the buffer size minus queued.
+    pub fn tick(&mut self, queued: u32, room: u32) -> Tick {
+        if queued == 0 {
+            self.empty_run += 1;
+            if self.empty_run >= 30 {
+                return Tick::Stuck(self.empty_run);
+            }
+        } else {
+            self.empty_run = 0;
+        }
+        Tick::Write(self.target.saturating_sub(queued).min(room))
+    }
+
+    pub fn is_low(&self, queued: u32) -> bool {
+        queued < self.low_mark
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +107,28 @@ mod tests {
 
     fn feed(w: &mut Watchdog, gap: f64, n: usize) -> Vec<Repair> {
         (0..n).filter_map(|_| w.request(gap, P)).collect()
+    }
+
+    #[test]
+    fn own_queue_tops_up_to_target_and_never_overfills() {
+        let mut q = OwnQueue::new(336, 144);
+        assert_eq!(q.tick(0, 432), Tick::Write(336));
+        assert_eq!(q.tick(300, 132), Tick::Write(36));
+        assert_eq!(q.tick(336, 96), Tick::Write(0));
+        assert_eq!(q.tick(400, 32), Tick::Write(0));
+        assert_eq!(q.tick(10, 20), Tick::Write(20)); // limited by room
+        assert!(q.is_low(100) && !q.is_low(200));
+    }
+
+    #[test]
+    fn own_queue_says_stuck_after_30_empty_ticks() {
+        let mut q = OwnQueue::new(336, 144);
+        for _ in 0..29 {
+            assert!(matches!(q.tick(0, 432), Tick::Write(_)));
+        }
+        assert_eq!(q.tick(0, 432), Tick::Stuck(30));
+        assert_eq!(q.tick(100, 332), Tick::Write(236));
+        assert_eq!(q.empty_run, 0);
     }
 
     #[test]
