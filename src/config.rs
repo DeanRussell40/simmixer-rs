@@ -48,6 +48,12 @@ pub struct Config {
     /// Admin task to run once just after Windows starts, to restart the cable
     /// drivers (engine_cable_reset_task; off when missing).
     pub cable_reset_task: Option<String>,
+    /// Feed an exclusive output from our own queue (engine_own_queue,
+    /// default true since 0.2.16); false = the driver's event-driven queue.
+    pub own_queue: bool,
+    /// How much our own queue keeps waiting, in ms (engine_queue_ms; default
+    /// two requested periods).
+    pub queue_ms: Option<f64>,
 }
 
 pub fn home() -> PathBuf {
@@ -117,5 +123,7 @@ pub fn load() -> Result<Config, String> {
         period_ms: v["engine_period_ms"].as_f64(),
         exclusive_out: v["engine_exclusive_out"].as_bool().unwrap_or(true),
         cable_reset_task: v["engine_cable_reset_task"].as_str().map(|s| s.to_string()),
+        own_queue: v["engine_own_queue"].as_bool().unwrap_or(true),
+        queue_ms: v["engine_queue_ms"].as_f64(),
     })
 }
