@@ -43,7 +43,7 @@ fn th() -> &'static Theme {
 }
 
 const EQ_FREQS: [&str; 10] = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
-const EQ_BUILTIN: [(&str, [f64; 10]); 8] = [
+const EQ_BUILTIN: [(&str, [f64; 10]); 10] = [
     ("Flat", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
     // Measured on iRacing laps in 8 cars: tyre scrub is a hump at about
     // 700-900 Hz in all of them. Both lift that, keep the bass, and ease
@@ -52,6 +52,10 @@ const EQ_BUILTIN: [(&str, [f64; 10]); 8] = [
     // their engine note at 200-230 Hz, so 250 Hz comes down instead of 500.
     ("Tin Top", [0.0, 1.0, 1.0, 0.0, -2.0, 4.0, -1.0, -3.0, -3.0, 0.0]),
     ("Open Wheel", [0.0, 1.0, 1.0, -2.0, 0.0, 4.0, -1.0, -2.0, -2.0, 0.0]),
+    // The same two shapes at twice the strength (Dean couldn't hear Tin Top on 27 Dec).
+    // With headroom on they play about 7 dB quieter; turn the knob up to match.
+    ("Tin Top Strong", [0.0, 2.0, 2.0, 0.0, -4.0, 8.0, -2.0, -6.0, -6.0, 0.0]),
+    ("Open Wheel Strong", [0.0, 2.0, 2.0, -4.0, 0.0, 8.0, -2.0, -4.0, -4.0, 0.0]),
     ("Voice clarity", [-12.0, -8.0, -4.0, -1.0, 0.0, 1.0, 3.0, 4.0, 1.0, -1.0]),
     ("Bass cut", [-12.0, -8.0, -5.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
     ("Bass boost", [6.0, 6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
