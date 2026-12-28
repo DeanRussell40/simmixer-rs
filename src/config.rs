@@ -52,7 +52,7 @@ pub struct Config {
     /// default true since 0.2.16); false = the driver's event-driven queue.
     pub own_queue: bool,
     /// How much our own queue keeps waiting, in ms (engine_queue_ms; default
-    /// two requested periods plus 1 ms).
+    /// two requested periods).
     pub queue_ms: Option<f64>,
 }
 

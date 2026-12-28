@@ -691,10 +691,11 @@ unsafe fn run_own_queue(
     let clock_f = clock.GetFrequency()? as f64;
     // The G733 hands back a bigger buffer than asked for (24 ms for 9 ms on
     // 27 Dec), so size the queue from the period we asked for, not the
-    // buffer: two periods plus 1 ms unless engine_queue_ms says otherwise.
+    // buffer: two periods (6 ms at 3 ms, measured best on 28 Dec: no slowdowns,
+    // no added delay) unless engine_queue_ms says otherwise.
     let target = match queue_ms {
         Some(ms) => (ms * RATE as f64 / 1000.0).round() as u32,
-        None => 2 * period + RATE / 1000,
+        None => 2 * period,
     }
     .clamp(period.max(48), buf_frames);
     let mut q = OwnQueue::new(target, period);
